@@ -1,0 +1,5 @@
+# Runtime log file (auto-recreated on startup by LogLine / ResetLog)
+/lib/logs/delivery_log.txt
+
+# Local debug screenshots & failed OCR captures (auto-recreated when enabled)
+/lib/logs/debug_frames/

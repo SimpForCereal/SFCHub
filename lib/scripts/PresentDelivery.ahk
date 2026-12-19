@@ -1,0 +1,3742 @@
+; ============================================================================
+;  Present Delivery Macro Module (loaded by App.ahk)
+;  Keybinds & settings live in lib\config\settings.ini (editable in GUI).
+;  VIP link, Roblox account, and Discord webhook are stored DPAPI-encrypted outside the macro folder.
+;  Defaults: F1 start | F2 stop | F3 close | F4 reset cal (Ctrl+F4 auto-cal)
+;            F5 reload | F6 save TP | F8 pause | 1 axe slot
+; ============================================================================
+
+
+PD_Init() {
+    global Cfg, Data, Net, St
+    Cfg := LoadSettings()
+    Data := BuildMapData()
+    Net := BuildNetwork()
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, handlingDisconnect: false, houseFails: Map()}
+    PruneFailedOcrDirs()
+    SetTimer PruneFailedOcrDirs, 900000
+}
+
+StopRunAction() {
+    St.stop := true
+    St.paused := false
+    ReleaseAll()
+    Note("Stopping...")
+}
+
+ForceCloseAction(src := "") {
+    St.stop := true
+    St.paused := false
+    ReleaseAll()
+    LogLine("Force closing script" (src != "" ? " (" src ")." : "."))
+    ToolTip()
+    ExitApp()
+}
+
+ReloadScriptAction() {
+    ReleaseAll()
+    Reload()
+}
+
+TogglePause() {
+    if !St.busy {
+        Note("Nothing is running right now.")
+        return
+    }
+    St.paused := !St.paused
+    if St.paused {
+        UpdateGuiStatus("paused")
+        Note("PAUSED (" FormatKeyLabel(Cfg.keyPause) " = resume, " FormatKeyLabel(Cfg.keyStop) " = stop)", 0)
+    } else {
+        UpdateGuiStatus("running")
+        Note("Resumed.", 2000)
+    }
+}
+
+; ---------------------------------------------------------------- main flow --
+
+Guarded(action) {
+    if St.busy
+        return
+    St.busy := true
+    St.stop := false
+    St.paused := false
+    St.pausedMs := 0
+    St.turnKeyHeld := ""
+    St.consecFails := 0
+    St.runT0 := NowMs()
+    St.frames := []
+    St.frameSeq := 0
+    St.dirReset := false
+    St.zoomed := false
+    St.lastRawHouses := 0
+    hadError := false
+    try {
+        UpdateGuiStatus("running")
+        FocusGame()
+        action()
+    } catch StopRun {
+        Note("Stopped.")
+    } catch ReconnectedRun {
+        Note("Reconnected to VIP server.")
+    } catch Error as err {
+        if (!St.handlingDisconnect && (disc := DetectDisconnect())) {
+            res := HandleDisconnect(disc)
+            if (res = "paused" || res = "stopped")
+                return
+        }
+        hadError := true
+        Note("STOPPED: " err.Message, 0)
+        Webhook.Event("Error", "Macro stopped by an error", err.Message, 0xED4245, true, 0, true)
+        SoundBeep 400, 600
+    } finally {
+        St.paused := false
+        St.turnKeyHeld := ""
+        ReleaseAll()
+        FlushFrames()
+        St.busy := false
+        UpdateGuiStatus(hadError ? "error" : "ready")
+    }
+}
+
+class StopRun extends Error {
+}
+
+class OcrError extends Error {
+}
+
+class ReconnectedRun extends Error {
+}
+
+HourlyRun() {
+    atEgg := true
+    Loop {
+        ResetLog()
+        PruneFailedOcrDirs()
+        LogLine("Starting new run.")
+        Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
+        St.paused := false
+        St.consecFails := 0
+        St.runT0 := NowMs()
+        St.cycleT0 := ActiveMs()
+        St.delivered := 0
+        St.lastSummary := ""
+        St.frames := []
+        St.frameSeq := 0
+        St.dirReset := false
+        St.emptyHour := ""
+        St.lastRawHouses := 0
+        St.houseFails := Map()
+        St.lastDiscCheck := NowMs()
+        cycleHour := HourKey()
+        succeeded := false
+        ocrFails := 0
+        reconnected := false
+        try {
+            Loop 4 {    ; initial attempt + up to 3 walk-around & teleport retries
+                try {
+                    FullRun(atEgg)
+                    succeeded := true
+                    break
+                } catch StopRun {
+                    throw StopRun()
+                } catch ReconnectedRun {
+                    reconnected := true
+                    break
+                } catch Error as err {
+                    if (!St.handlingDisconnect && (disc := DetectDisconnect())) {
+                        HandleDisconnect(disc)
+                        if St.stop
+                            throw StopRun("stop")
+                        if St.paused {
+                            CheckPaused()
+                            continue
+                        }
+                    }
+                    Note("Run error (try " A_Index "/4): " err.Message, 0)
+                    Webhook.Event("Error", "Run error (try " A_Index "/4)", err.Message, 0xED4245, true, 90)
+                    SoundBeep 400, 500
+                    ReleaseAll()
+                    FlushFrames()
+                    if (err is OcrError) {
+                        ocrFails += 1
+                        ; unreadable scroll rows are usually background interference; skip spawn re-reads and go check station
+                        if (ocrFails >= 1)
+                            break
+                    }
+                    if (A_Index >= 4)
+                        break
+                    atEgg := false
+                    St.pos := 0
+                    try RecoverWalkAndTeleport(A_Index)
+                    catch StopRun {
+                        throw StopRun()
+                    } catch ReconnectedRun {
+                        reconnected := true
+                        break
+                    } catch Error as tpErr {
+                        Note("Recovery teleport failed: " tpErr.Message, 0)
+                        ReleaseAll()
+                    }
+                }
+            }
+            if reconnected {
+                atEgg := false
+                St.pos := 0
+                St.zoomed := false
+                continue
+            }
+            confirmedEmpty := succeeded
+            if !succeeded {
+                noProgress := 0
+                Loop 6 {
+                    if (noProgress >= 3)
+                        break
+                    stStatus := ""
+                    try {
+                        Note("Checking the gift station before returning to the egg (try " (noProgress + 1) "/3)...", 0)
+                        stStatus := CheckGiftStation()
+                    } catch StopRun {
+                        throw StopRun()
+                    } catch ReconnectedRun {
+                        reconnected := true
+                        break
+                    } catch Error as chkErr {
+                        noProgress += 1
+                        Note("Gift station check failed (" noProgress "/3): " chkErr.Message, 0)
+                        ReleaseAll()
+                        FlushFrames()
+                        if (noProgress < 3) {
+                            St.pos := 0
+                            try RecoverWalkAndTeleport(noProgress)
+                            catch StopRun {
+                                throw StopRun()
+                            } catch ReconnectedRun {
+                                reconnected := true
+                                break
+                            } catch Error as tpErr {
+                                Note("Station recovery teleport failed: " tpErr.Message, 0)
+                                ReleaseAll()
+                            }
+                        }
+                        continue
+                    }
+                    if (stStatus = "empty") {
+                        Note("Gift station is empty - returning to egg.")
+                        Webhook.Event("Empty", "No gifts left", "The gift station is empty. Delivered " St.delivered " gifts this run in " FmtDuration(ActiveMs() - St.cycleT0) ".", 0x5865F2, true, 120)
+                        St.stationEmpty := true
+                        St.emptyHour := HourKey()
+                        confirmedEmpty := true
+                        break
+                    }
+                    if (stStatus = "list" || stStatus = "has_gifts") {
+                        beforeDeliv := St.delivered
+                        Note("Presents found at gift station - resuming delivery cycle.")
+                        if (stStatus = "has_gifts")
+                            St.pos := 0
+                        try {
+                            FullRun(false)
+                            succeeded := true
+                            confirmedEmpty := true
+                            break
+                        } catch StopRun {
+                            throw StopRun()
+                        } catch ReconnectedRun {
+                            reconnected := true
+                            break
+                        } catch Error as runErr {
+                            Note("Resume cycle error: " runErr.Message, 0)
+                            SoundBeep 400, 500
+                            ReleaseAll()
+                            FlushFrames()
+                            if (runErr is OcrError && St.delivered <= beforeDeliv) {
+                                LogLine("ERROR: OCR issue persisted after checking gift station - stopping retry loop (staying off egg).")
+                                noProgress := 3
+                                break
+                            }
+                            if (St.delivered > beforeDeliv)
+                                noProgress := 0
+                            else
+                                noProgress += 1
+                        }
+                    } else {
+                        noProgress += 1
+                        Note("Gift station status unclear (" stStatus ", " noProgress "/3) - retrying check.", 0)
+                    }
+                    if (noProgress < 3) {
+                        St.pos := 0
+                        try RecoverWalkAndTeleport(noProgress)
+                        catch StopRun {
+                            throw StopRun()
+                        } catch ReconnectedRun {
+                            reconnected := true
+                            break
+                        } catch Error as tpErr {
+                            Note("Station recovery teleport failed: " tpErr.Message, 0)
+                            ReleaseAll()
+                        }
+                    }
+                }
+                if reconnected {
+                    atEgg := false
+                    St.pos := 0
+                    St.zoomed := false
+                    continue
+                }
+                if !confirmedEmpty {
+                    ; never stay off the egg: could not confirm the station, so go hatch anyway and retry next hour
+                    Note("Could not confirm the gift station is empty - going to the egg anyway.", 0)
+                    Webhook.Event("Warn", "Gift station not confirmed empty", "Could not confirm it after several checks. Going to the egg anyway; the next hourly run will check again.", 0xFAA61A, true, 300)
+                }
+                if !succeeded {
+                    ReleaseAll()
+                    ; keep trying to reach the egg until it works (stop key, reconnect, or the next hour interrupts)
+                    Loop {
+                        try {
+                            ReturnToEgg()
+                            atEgg := true
+                            St.lastSummary := FinishRunSummary(ActiveMs() - St.cycleT0, confirmedEmpty ? " (after recovery)" : " (station unconfirmed)")
+                            break
+                        } catch StopRun {
+                            throw StopRun()
+                        } catch ReconnectedRun {
+                            reconnected := true
+                            break
+                        } catch Error as eggErr {
+                            Note("Return to egg failed (try " A_Index "): " eggErr.Message " - trying again.", 0)
+                            atEgg := false
+                            ReleaseAll()
+                        }
+                        if (HourKey() != cycleHour) {
+                            ; the next hourly run is due: let it start instead of retrying here
+                            if (St.emptyHour = "")
+                                St.emptyHour := cycleHour
+                            break
+                        }
+                        St.pos := 0
+                        try RecoverWalkAndTeleport(A_Index)
+                        catch StopRun {
+                            throw StopRun()
+                        } catch ReconnectedRun {
+                            reconnected := true
+                            break
+                        } catch Error {
+                            ReleaseAll()
+                        }
+                    }
+                    ReleaseAll()
+                } else {
+                    atEgg := true
+                }
+                if reconnected {
+                    atEgg := false
+                    St.pos := 0
+                    St.zoomed := false
+                    continue
+                }
+            } else {
+                atEgg := true
+            }
+            doneHour := St.emptyHour != "" ? St.emptyHour : HourKey()
+            WaitForNextHour(doneHour, atEgg, St.lastSummary)
+        } catch ReconnectedRun {
+            atEgg := false
+            St.pos := 0
+            St.zoomed := false
+            continue
+        }
+    }
+}
+
+RecoverWalkAndTeleport(attempt, skipWalk := false) {
+    static patterns := [
+        [["s", 500], ["a", 400], ["w", 300]],
+        [["d", 500], ["s", 500], ["a", 400]],
+        [["w", 500], ["d", 500], ["s", 550]]
+    ]
+    Note("Recovery #" attempt (skipWalk ? ": teleporting..." : ": quick unstuck walk and Teleport..."))
+    FocusGame()
+    if !skipWalk {
+        seq := patterns[Mod(attempt - 1, patterns.Length) + 1]
+        for step in seq {
+            Tap("Space")
+            Hold([step[1]])
+            Nap(step[2])
+            Hold([])
+            Nap(50)
+        }
+    }
+    Teleport()
+}
+
+HourKey() => FormatTime(, "yyyyMMddHH")
+
+SecondsUntilNextHour(doneHour) {
+    if (HourKey() != doneHour)
+        return Max(0, 5 - Integer(A_Sec))
+    return (59 - Integer(A_Min)) * 60 + (65 - Integer(A_Sec))
+}
+
+WaitForNextHour(doneHour, atEgg := true, summary := "") {
+    rem := SecondsUntilNextHour(doneHour)
+    locLabel := atEgg ? "at egg" : "off egg"
+    Note(Format("Hourly wait: {} until top of next hour (~{}m {}s). {} to stop.", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 5000)
+    lastTip := 0
+    lastJump := NowMs()
+    prefix := summary != "" ? summary " | " : ""
+    Loop {
+        cur := HourKey()
+        if (cur != doneHour && (Integer(A_Min) > 0 || Integer(A_Sec) >= 5)) {
+            ToolTip()
+            Note("Top of the hour (" FormatTime(, "HH:mm:ss") ") - returning to presents!")
+            return
+        }
+        now := NowMs()
+        if (atEgg && now - lastJump >= 600000) {
+            lastJump := now
+            FocusGame()
+            Tap("Space")
+            LogLine("Anti-idle jump (at egg).")
+        }
+        if (now - lastTip >= 15000) {
+            rem := SecondsUntilNextHour(doneHour)
+            ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left) - {} to stop", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 10, 10
+            lastTip := now
+        }
+        if atEgg
+            Webhook.WatchHatch()
+        Nap(1000)
+    }
+}
+
+FmtDuration(ms) {
+    tenths := Round(Max(0, ms) / 100)
+    mins := tenths // 600
+    secTenths := Mod(tenths, 600)
+    return Format("{}m {:02d}.{}s", mins, secTenths // 10, Mod(secTenths, 10))
+}
+
+FinishRunSummary(elapsedMs, tag := "") {
+    dur := FmtDuration(elapsedMs)
+    pace := St.delivered > 0 ? Format(" ({:.1f}s/gift)", Max(0, elapsedMs) / 1000 / St.delivered) : ""
+    Note("Finished" tag ". Gifts delivered this run: " St.delivered " | Time: " dur pace, 0)
+    return Format("Last: {} gifts in {}{}", St.delivered, dur, pace)
+}
+
+FullRun(atEgg := true) {
+    St.stationEmpty := false
+    EnsureRobloxFocus()    ; must come first: reading the screen needs Roblox in front
+    CloseTabList()    ; an open player list hides the teleport menu
+    if atEgg {
+        St.delivered := 0
+        St.pos := 0
+        St.axeEquipped := false
+        ; 1. walk off the egg so auto-open stops and T opens the teleport menu
+        LeaveEgg()
+    }
+
+    ; 2. teleport to the event
+    if !St.pos
+        Teleport()
+
+    ; 2b. equip the axe with "1" and confirm via OCR ("Equipped ... Axe")
+    if !St.axeEquipped
+        EquipAxe()
+
+    ; 2c. auto-calibrate walking speed inside FullRun whenever Calibrated=0
+    calVal := IniRead(IniPath(), "walk", "Calibrated", Cfg.calibrated)
+    if IsNumber(calVal)
+        Cfg.calibrated := Number(calVal)
+    if !Cfg.calibrated
+        AutoCalibrateSpeed(false)
+
+    ; if gifts are already being carried, drop them off first
+    initList := ReadList()
+    if initList.Count
+        DeliverAll(initList)
+
+    ; 3. collect and deliver until the station is empty
+    Loop 12 {
+        if !PickUp()
+            break
+        DeliverAll(St.cachedList)
+    }
+    if (!St.stationEmpty && !NoGiftsLeft())
+        throw Error("The station does not say it is empty, so I am not treating the run as finished.")
+    St.emptyHour := HourKey()
+    emptyMs := St.cycleT0 ? (ActiveMs() - St.cycleT0) : (NowMs() - St.runT0)
+    Webhook.Event("Empty", "No gifts left", "The gift station is empty. Delivered " St.delivered " gifts this run in " FmtDuration(emptyMs) ".", 0x5865F2, true, 120)
+
+    ; 4. back to the egg and auto-open
+    ReturnToEgg()
+    elapsedMs := St.cycleT0 ? (ActiveMs() - St.cycleT0) : (NowMs() - St.runT0)
+    St.lastSummary := FinishRunSummary(elapsedMs)
+}
+
+StationRingBias() {
+    if !EnsureGdip()
+        return 0
+    r := GameRect()
+    bx0 := Round(r.x + r.w * 0.05), by0 := Round(r.y + r.h * 0.48)
+    bw := Round(r.w * 0.90), bh := Round(r.h * 0.42)
+    hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    leftCyan := 0, rightCyan := 0
+    try {
+        midL := Round(bw * 0.45), midR := Round(bw * 0.55)
+        py := 0
+        while (py < bh) {
+            px := 0
+            while (px < bw) {
+                argb := 0
+                DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", px, "int", py, "uint*", &argb)
+                rC := (argb >> 16) & 0xFF, gC := (argb >> 8) & 0xFF, bC := argb & 0xFF
+                if (rC <= 80 && gC >= 200 && bC >= 230) {
+                    if (px < midL)
+                        leftCyan += 1
+                    else if (px > midR)
+                        rightCyan += 1
+                }
+                px += 6
+            }
+            py += 6
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    if (leftCyan >= rightCyan + 15 && leftCyan >= 25)
+        return -1
+    if (rightCyan >= leftCyan + 15 && rightCyan >= 25)
+        return 1
+    return 0
+}
+
+SearchStationRing() {
+    St.cachedList := 0
+    list := ReadList()
+    if list.Count {
+        St.cachedList := list
+        return "list"
+    }
+    if NoGiftsLeft(true)
+        return "empty"
+    ; small search around the circle, steering toward the cyan ring first if visible off-center
+    bias := StationRingBias()
+    steps := (bias < 0)
+        ? [[-8, 0], [0, -8], [16, 0], [0, 16], [-16, 0], [8, -8]]
+        : [[8, 0], [0, -8], [-16, 0], [0, 16], [16, 0], [-8, -8]]
+    offX := 0, offY := 0
+    for step in steps {
+        Move(step[1], step[2], false, "find_station")
+        offX += step[1], offY += step[2]
+        Hold([])
+        Nap(100)
+        list := ReadList()
+        if list.Count {
+            if (offX != 0 || offY != 0)
+                Move(-offX, -offY, false, "station_center"), Hold([])
+            St.cachedList := list
+            return "list"
+        }
+        if NoGiftsLeft(true) {
+            if (offX != 0 || offY != 0)
+                Move(-offX, -offY, false, "station_center"), Hold([])
+            return "empty"
+        }
+    }
+    if NoGiftsLeft(false) {
+        if (offX != 0 || offY != 0)
+            Move(-offX, -offY, false, "station_center"), Hold([])
+        return "empty"
+    }
+    return "miss"
+}
+
+CheckGiftStation() {
+    if (St.pos != Net.spawn)
+        Teleport()
+    Note("Walking to the gift station to check for presents")
+    WalkStationFromSpawn()
+    St.pos := Net.station
+    Nap(100)
+    res := SearchStationRing()
+    if (res != "miss")
+        return res
+    return (St.lastRawHouses > 0) ? "unreadable" : "has_gifts"
+}
+
+; Returns true once a delivery list is on screen, false when the station is empty.
+PickUp() {
+    St.cachedList := 0
+    if St.stationEmpty
+        return false
+    list := ReadList()
+    if list.Count {
+        St.cachedList := list
+        return true
+    }
+    if (St.lastRawHouses > 0) {
+        Nap(100)
+        list := ReadList()
+        if list.Count {
+            St.cachedList := list
+            return true
+        }
+        if (St.lastRawHouses > 0)
+            throw OcrError("Delivery list still shows unreadable house row(s) - check lib\logs\delivery_log.txt.")
+    }
+    Loop 3 {
+        station := Net.station
+        if (A_Index = 1 && St.pos && St.pos != Net.spawn && Dist(St.pos, station) < Cfg.tpPx + Dist(Net.spawn, station)) {
+            Note("Walking back to the gift station")
+            WalkRoute(St.pos, station)
+        } else {
+            if (St.pos != Net.spawn)
+                Teleport()
+            Note("Walking to the gift station")
+            WalkStationFromSpawn()
+        }
+        St.pos := station
+        Nap(100)
+        res := SearchStationRing()
+        if (res = "list")
+            return true
+        if (res = "empty") {
+            St.stationEmpty := true
+            return false
+        }
+        if (St.lastRawHouses > 0)
+            throw OcrError("Delivery list still shows unreadable house row(s) at station - check lib\logs\delivery_log.txt.")
+        if (A_Index = 1 && res = "miss" && Cfg.speed >= 43)
+            WarnNoAxe("Missed gift station circle (walked too short).")
+        St.pos := 0    ; position unknown: forces a teleport on the next try
+    }
+    if (Cfg.speed >= 43)
+        WarnNoAxe("Could not find the gift station.")
+    throw Error("Could not find the gift station.")
+}
+
+DeliverAll(initialList := 0) {
+    St.cachedList := 0
+    fails := Map()
+    Loop 6 {
+        if (A_Index = 1 && initialList && initialList.Count) {
+            list := initialList
+            initialList := 0
+        } else {
+            list := ReadList()
+        }
+        if !list.Count {
+            if (St.lastRawHouses > 0) {
+                Nap(100)
+                list := ReadList()
+            }
+            if !list.Count {
+                if (St.lastRawHouses > 0)
+                    throw OcrError("Some houses remain on the list but could not be parsed by OCR.")
+                return
+            }
+        }
+        remaining := list
+        walkFailed := Map()
+        order := PlanOrder(St.pos ? St.pos : Net.spawn, remaining)
+        Note("Route: " JoinHouses(order))
+        for house in order {
+            if !remaining.Has(house)
+                continue
+            count := remaining[house]
+            forceTp := walkFailed.Has(house)
+            res := DeliverTo(house, remaining, forceTp, walkFailed)
+            if !res.done {
+                if !res.usedTp
+                    LogLine("Walk-first miss on house #" house " - retrying with teleport")
+                ; retry from a fresh, known position via teleport (DeliverTo teleports when forceTp=true)
+                res := DeliverTo(house, remaining, true, walkFailed)
+                if !res.done {
+                    St.consecFails += 1
+                    if (St.consecFails >= 2 && Cfg.speed >= 43)
+                        WarnNoAxe("Multiple houses missed in a row.")
+                    fails[house] := fails.Has(house) ? fails[house] + 1 : 1
+                    St.houseFails[house] := St.houseFails.Has(house) ? St.houseFails[house] + 1 : 1
+                    totalFails := St.houseFails[house]
+                    if (fails[house] >= 2 || totalFails >= 3) {
+                        LogLine("ERROR: House #" house " missed " totalFails "x after teleport - treating as OCR misread and checking gift station.")
+                        throw OcrError("House #" house " missed " totalFails "x after teleport (likely OCR misread). Checking gift station.")
+                    }
+                    St.since := 99
+                    continue
+                }
+            }
+            St.consecFails := 0
+            if St.houseFails.Has(house)
+                St.houseFails.Delete(house)
+            St.delivered += count
+            remaining.Delete(house)
+        }
+    }
+    if ReadList().Count
+        throw Error("Some houses are still on the list after several rounds.")
+}
+
+DeliverTo(house, remaining := 0, forceTp := false, walkFailed := 0) {
+    target := Net.houseNode[house]
+    walkDist := St.pos ? Dist(St.pos, target) : 1.0e9
+    spawnDist := Dist(Net.spawn, target)
+    tpDist := Cfg.tpPx + spawnDist
+    atSpawn := (!forceTp && St.pos = Net.spawn)
+    withinReset := (Cfg.resetEvery <= 0 || St.since < Cfg.resetEvery + 1)
+    ; allow up to 2 extra short hops past ResetEvery when walking is much faster than teleporting
+    shortSave := (Cfg.resetEvery > 0 && St.since <= Cfg.resetEvery + 2 && walkDist <= 180 && walkDist < spawnDist)
+    canWalk := (!forceTp && St.pos && walkDist < tpDist && (withinReset || shortSave))
+    usedTp := !canWalk
+    if usedTp
+        Teleport()
+    else if (!atSpawn && !withinReset && Cfg.trace)
+        LogLine(Format("TRACE Walk-first override past ResetEvery (since={}, walk={:.1f}, spawn={:.1f})", St.since, walkDist, spawnDist))
+    Note("Delivering to house #" house " (" St.delivered " done)" ((usedTp || atSpawn) ? "" : " [walk-first]"))
+    if (remaining && remaining.Count > 1)
+        WalkAndCollect(target, remaining, house, walkFailed)
+    else {
+        WalkRoute(St.pos, target)
+        St.pos := target
+        St.since += 1
+    }
+    done := DeliverAtCurrentNode(house)
+    return {done: done, usedTp: usedTp}
+}
+
+WalkAndCollect(target, remaining, mainHouse, walkFailed := 0) {
+    if (St.pos = target)
+        return
+    path := PathTo(St.pos, target)
+    stops := []
+    seen := Map()
+    Loop Max(0, path.Length - 2) {
+        nodeId := path[A_Index + 1]
+        if !Net.nodeToHouses.Has(nodeId)
+            continue
+        for h in Net.nodeToHouses[nodeId] {
+            if (h != mainHouse && remaining.Has(h) && !seen.Has(h) && !(walkFailed && walkFailed.Has(h))) {
+                seen[h] := true
+                stops.Push([nodeId, h])
+            }
+        }
+    }
+    for stop in stops {
+        stopNode := stop[1], stopHouse := stop[2]
+        if !remaining.Has(stopHouse)
+            continue
+        if (St.pos != stopNode) {
+            WalkRoute(St.pos, stopNode)
+            St.pos := stopNode
+            St.since += 1
+        }
+        Note("On-route stop: house #" stopHouse " (" St.delivered " done)")
+        if DeliverAtCurrentNode(stopHouse) {
+            St.consecFails := 0
+            St.delivered += remaining[stopHouse]
+            remaining.Delete(stopHouse)
+            LogLine("On-route house #" stopHouse " delivered=yes")
+        } else {
+            LogLine("On-route house #" stopHouse " missed - resetting via teleport before continuing")
+            if walkFailed
+                walkFailed[stopHouse] := true
+            Teleport()
+            break
+        }
+    }
+    if (St.pos != target) {
+        WalkRoute(St.pos, target)
+        St.pos := target
+        St.since += 1
+    }
+}
+
+DeliverAtCurrentNode(house) {
+    target := Net.houseNode[house]
+    p := Net.pts[target]
+    door := Data.houses[house]
+    vx := door[1] - p[1], vy := door[2] - p[2]
+    len := Sqrt(vx * vx + vy * vy)
+    maxGo := (door.Length >= 4 && door[4] > 0) ? door[4] : 20
+    go := Max(0, Min(len - Cfg.stopShort, maxGo))
+    noTurn := (door.Length >= 3 && door[3] = 0)
+    ang := noTurn ? 0 : DoorAngle(vx, vy)
+    LogLine(Format("House #{} approach from {} ({:.1f},{:.1f}) -> door ({},{}) go={:.1f} ang={:.0f}", house, NodeLabel(target), p[1], p[2], door[1], door[2], go, ang))
+
+    TurnBy(ang)
+    camX := noTurn && len > 0 ? vx * go / len : 0
+    camY := noTurn && len > 0 ? vy * go / len : -go
+    Move(camX, camY, true, "door_" house)
+    Hold([])
+    CaptureFrame("door_" house)
+    done := Delivered(house)
+
+    if !done {
+        ; tiny centered step-in and micro-adjust only if direct approach fell barely shy
+        for d in [[0, -5], [0, -5], [-6, 0], [12, 0]] {
+            Move(d[1], d[2], true, "sweep_" house)
+            Hold([])
+            camX += d[1], camY += d[2]
+            if (done := Delivered(house))
+                break
+        }
+        CaptureFrame("after_sweep_" house)
+    }
+    LogLine("House #" house " delivered=" (done ? "yes" : "no"))
+    if !done
+        SaveFailedOcr("house_miss (delivered=no)", "House #" house, St.lastListTrace)
+    Move(-camX, -camY, false, "back_" house)
+    Hold([])
+    TurnBy(-ang)
+    FlushFrames()
+    return done
+}
+
+; Signed angle in degrees (-180..180) from North (0, -1) to vector (vx, vy).
+; Negative = left (counter-clockwise), Positive = right (clockwise).
+DoorAngle(vx, vy) {
+    static rad2deg := 180 / 3.141592653589793
+    ny := -vy
+    if (ny > 0)
+        return ATan(vx / ny) * rad2deg
+    if (ny < 0)
+        return (ATan(vx / ny) + (vx >= 0 ? 3.141592653589793 : -3.141592653589793)) * rad2deg
+    return vx > 0 ? 90 : (vx < 0 ? -90 : 0)
+}
+
+FaceAngle(targetDeg) {
+    diff := Mod(targetDeg - St.camAngle + 540, 360) - 180
+    TurnBy(diff)
+    St.camAngle := targetDeg
+}
+
+TurnBy(deg) {
+    if (Abs(deg) < 2)
+        return
+    key := deg > 0 ? "Right" : "Left"
+    ms := Round(Abs(deg) * Cfg.turnMs / 90)
+    Hold([])
+    St.turnKeyHeld := key
+    SendEvent "{" key " down}"
+    try Nap(ms)
+    finally {
+        SendEvent "{" key " up}"
+        St.turnKeyHeld := ""
+    }
+    St.camAngle := Mod(St.camAngle + deg + 540, 360) - 180
+    Nap(10)
+}
+
+Delivered(house) {
+    Loop 2 {
+        SendEvent "{e down}"
+        Nap(35)
+        SendEvent "{e up}"
+        Nap(35)
+    }
+    Nap(80)
+    ; Fast row-count path when the scroll header and bottom border are clearly visible (prevRaw >= 2)
+    prevRaw := St.lastRawHouses
+    if (prevRaw >= 2) {
+        Loop 3 {
+            cnt := CountListRows(&sawTitle, &sawBorder)
+            if (!sawTitle || !sawBorder || cnt < prevRaw - 1)
+                break
+            if (cnt = prevRaw - 1) {
+                Nap(60)
+                cnt2 := CountListRows(&st2, &sb2)
+                if (st2 && sb2 && cnt2 = prevRaw - 1) {
+                    St.lastRawHouses := cnt2
+                    return true
+                }
+                break
+            }
+            if (A_Index < 3)
+                Nap(110)
+            else
+                return false
+        }
+    }
+    ; Fallback to full OCR confirmation when row count is ambiguous or prevRaw <= 1
+    if CheckHouseStillOnList(house)
+        return false
+    Nap(40)
+    if CheckHouseStillOnList(house)
+        return false
+    if (St.lastRawHouses > 0)
+        St.lastRawHouses -= 1
+    return true
+}
+
+CountListRows(&sawTitle := false, &sawBorder := false) {
+    sawTitle := false, sawBorder := false
+    if !EnsureGdip()
+        return -1
+    r := GameRect()
+    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.195)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.190)
+    hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
+    pBox := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
+        return -1
+    bands := 0
+    rect := Buffer(16, 0), bmd := Buffer(32, 0)
+    NumPut("int", 0, "int", 0, "int", bw, "int", bh, rect)
+    locked := false
+    try {
+        if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBox, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd)
+            return -1
+        locked := true
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        xStart := Round(bw * 0.05), xEnd := Round(bw * 0.86)
+        scanW := xEnd - xStart + 1
+        minDark := Max(4, Round(bw * 0.075)), maxDark := Max(25, Round(bw * 0.55))
+        minCream := Max(10, Round(bw * 0.14))
+        minTitleRed := Max(18, Round(scanW * 0.27))
+        minTitleHiRed := Max(10, Round(scanW * 0.22))
+        minTitleCream := Max(6, Round(scanW * 0.10))
+        minScrollFill := Round(scanW * 0.72)
+        borderDark := Round(scanW * 0.85)
+        inBand := false, rStart := 0, titleRows := 0
+        loop bh {
+            py := A_Index - 1
+            row := scan0 + py * stride
+            dark := 0, red := 0, hiRed := 0, cream := 0
+            x := xStart
+            while (x <= xEnd) {
+                off := row + x * 4
+                bC := NumGet(off, 0, "uchar"), gC := NumGet(off, 1, "uchar"), rC := NumGet(off, 2, "uchar")
+                if (0.299 * rC + 0.587 * gC + 0.114 * bC < 155)
+                    dark += 1
+                if (rC > gC + 40 && rC > bC + 40) {
+                    red += 1
+                    if (rC >= 165)
+                        hiRed += 1
+                }
+                if (rC >= 220 && gC >= 205 && bC >= 175 && rC >= bC + 15)
+                    cream += 1
+                x += 1
+            }
+            if (!sawTitle) {
+                if (red >= minTitleRed && hiRed >= minTitleHiRed && cream >= minTitleCream && (red + cream) >= minScrollFill) {
+                    titleRows += 1
+                    if (titleRows >= 2)
+                        sawTitle := true
+                } else {
+                    titleRows := 0
+                }
+            }
+            if (sawTitle && red < 5 && dark >= borderDark) {
+                if (inBand && py - rStart >= 4)
+                    bands += 1
+                inBand := false
+                if (bands > 0) {
+                    sawBorder := true
+                    break
+                }
+                sawTitle := false, titleRows := 0
+            }
+            isText := (sawTitle && cream >= minCream && dark >= minDark && dark < maxDark && red < 5 && (cream + dark) >= minScrollFill)
+            if (isText && !inBand)
+                inBand := true, rStart := py
+            else if (!isText && inBand) {
+                inBand := false
+                if (py - rStart >= 4)
+                    bands += 1
+            }
+        }
+        if (inBand && bh - rStart >= 4)
+            bands += 1
+    } finally {
+        if locked
+            DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBox, "ptr", bmd)
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBox)
+    }
+    return bands
+}
+
+CheckHouseStillOnList(house) {
+    merged := Map()
+    prevRaw := St.lastRawHouses
+    traceLog := ""
+    maxRaw := ReadListRows(merged, &traceLog, house)
+    anyHeader := (maxRaw > 0)
+    if merged.Has(house)
+        return true
+    if (maxRaw = 0 || merged.Count < maxRaw) {
+        for spec in ListScanSpecs() {
+            if (spec.Length >= 9 && spec[9] && maxRaw = 0)
+                continue
+            if (A_Index > 3 && (merged.Count >= maxRaw && maxRaw > 0))
+                break
+            snap := ReadListSpec(spec)
+            for k, v in snap.list
+                if !merged.Has(k)
+                    merged[k] := v
+            if (snap.rawHouses > maxRaw)
+                maxRaw := snap.rawHouses
+            if snap.sawHeader
+                anyHeader := true
+            if merged.Has(house)
+                return true
+        }
+    }
+    if (maxRaw > St.lastRawHouses)
+        St.lastRawHouses := maxRaw
+    if (prevRaw > 1 && !anyHeader && maxRaw = 0) {
+        if Cfg.trace
+            LogLine(Format("TRACE CheckHouse #{} blank OCR while prevRaw={}, keeping", house, prevRaw))
+        return true
+    }
+    if (prevRaw > 2 && maxRaw < prevRaw - 2) {
+        if Cfg.trace
+            LogLine(Format("TRACE CheckHouse #{} partial OCR ({}/{} rows), keeping", house, maxRaw, prevRaw))
+        return true
+    }
+    if (maxRaw > merged.Count && (!prevRaw || maxRaw >= prevRaw)) {
+        if Cfg.trace
+            LogLine(Format("TRACE CheckHouse #{} ambiguous (parsed {}/{} rows, prevRaw={}), keeping{}", house, merged.Count, maxRaw, prevRaw, traceLog))
+        return true
+    }
+    return false
+}
+
+ReturnToEgg() {
+    Loop 3 {
+        Teleport()
+        Note("Walking to the egg")
+        WalkRoute(Net.spawn, Net.egg)
+        Nap(100)
+        ; tight speed-normalized 5-unit expanding spiral (r=5 then r=10) so we never jump over the egg
+        static eggSteps := [[0, 0], [0, -5], [5, 0], [0, 5], [0, 5], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [5, 0], [5, 0], [5, 0], [0, 5], [0, 5], [0, 5], [0, 5], [-5, 0], [-5, 0], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [0, -5]]
+        for step in eggSteps {
+            if (step[1] != 0 || step[2] != 0) {
+                Move(step[1], step[2], false, "egg_step")
+                Hold([])
+                Nap(100)
+            }
+            EnsureElfTutelClosed()
+            if EggVisible(true) {
+                Tap("t")
+                Nap(350)
+                if !MenuOpen() {
+                    Note("Auto-open is on.", 0)
+                    return
+                }
+                Tap("t")    ; that opened the teleport menu: close it and keep looking
+                Nap(180)
+            }
+        }
+    }
+    throw Error("Could not find the egg.")
+}
+
+; ------------------------------------------------------------------ teleport --
+
+Teleport() {
+    Hold([])
+    if !St.pos {
+        EnsureClassGuiClosed()
+        if EggVisible()
+            LeaveEgg()
+    }
+    Loop 5 {
+        FocusGame()
+        if (A_Index = 1 && St.pos) {
+            ; fast path during deliveries: press T immediately instead of pre-checking UI via OCR
+            Tap("t")
+            Nap(220)
+            open := MenuOpen()
+        } else {
+            if (A_Index = 2) {
+                EnsureTreePopupClosed()
+                EnsureClassGuiClosed()
+                if EggVisible()
+                    LeaveEgg()
+            }
+            open := MenuOpen()
+            if !open {
+                Tap("t")
+                Nap(220)
+                open := MenuOpen()
+            }
+            if !open && (EnsureTreePopupClosed() || EnsureElfTutelClosed()) {
+                Tap("t")
+                Nap(220)
+                open := MenuOpen()
+            }
+        }
+        if open {
+            r := GameRect()
+            tx := (A_Index > 1 && Mod(A_Index, 2) = 0 && r.w / r.h < 1.5) ? 0.5902 : Cfg.tpX
+            ty := (A_Index > 1 && Mod(A_Index, 2) = 0 && r.w / r.h < 1.5) ? 0.4708 : Cfg.tpY
+            ClickAt(r.x + r.w * tx, r.y + r.h * ty)
+            Nap(Cfg.loadMs)
+            stillOpen := MenuOpen()
+            if stillOpen {
+                Nap(300)
+                stillOpen := MenuOpen()
+            }
+            if !stillOpen {
+                SetupCamera()
+                St.pos := Net.spawn
+                St.since := 0
+                return
+            }
+            if Cfg.trace
+                LogLine(Format("TRACE Teleport click miss try={} ({:.4f},{:.4f})", A_Index, tx, ty))
+            CaptureFrame("tp_click_miss_" A_Index)
+            Tap("t")    ; click missed: close and retry
+        } else {
+            if Cfg.trace
+                LogLine("TRACE Teleport menu not detected try=" A_Index)
+            CaptureFrame("tp_blocked_" A_Index)
+            if EggVisible()
+                LeaveEgg()
+            else if (!St.pos && A_Index >= 2) {
+                ; step away from the egg even if hatch animations hide the prompt
+                Hold(A_Index >= 3 ? ["a", Cfg.leaveKey] : [Cfg.leaveKey])
+                Nap(900)
+                Hold([])
+                Nap(200)
+            }
+        }
+        Nap(150)
+    }
+    FlushFrames()
+    throw Error("Teleport failed. Hover the Christmas Event Teleport button and press " FormatKeyLabel(Cfg.keySaveTp) ".")
+}
+
+LeaveEgg() {
+    Note("Leaving the egg")
+    Hold([Cfg.leaveKey])
+    Nap(Cfg.leaveMs)
+    Hold([])
+    Nap(150)
+}
+
+SetupCamera() {
+    r := GameRect()
+    MouseMove r.x + r.w * 0.5, r.y + r.h * 0.5, 0
+    Nap(20)
+    if !St.zoomed {
+        Loop 30 {
+            Send "{WheelUp}"
+            Nap(8)
+        }
+        Nap(70)
+        Loop Cfg.zoomNotches {
+            Send "{WheelDown}"
+            Nap(25)
+        }
+        St.zoomed := true
+    }
+    ; spawn faces west: turn right about 90 degrees so that W = north on the map
+    SendEvent "{" Cfg.turnKey " down}"
+    try Nap(Cfg.turnMs)
+    finally SendEvent "{" Cfg.turnKey " up}"
+    St.camAngle := 0
+    Nap(40)
+    CaptureFrame("after_camera")
+}
+
+; ------------------------------------------------------------------ movement --
+
+; "w:7400,a:2600" -> timings measured from the video, scaled to your speed
+CopiedWalk(spec) {
+    for part in StrSplit(spec, ",", " ") {
+        kv := StrSplit(part, ":")
+        Hold(StrSplit(kv[1]))
+        Nap(Number(kv[2]) * 38 / Cfg.speed)
+        Hold([])
+        Nap(60)
+    }
+}
+
+WalkStationFromSpawn() {
+    WalkNodes(["spawn", "south", "preTree", "plazaMid", "gapN", "ia1", "n1", "n2", "oa1", "station"])
+}
+
+WalkNodes(names) {
+    raw := []
+    for name in names
+        raw.Push(Net.ids[name])
+    WalkPath(raw)
+}
+
+WalkRoute(from, to) {
+    WalkPath(PathTo(from, to))
+}
+
+WalkPath(raw) {
+    if (raw.Length < 2)
+        return
+    pts := [Net.pts[raw[1]]]
+    labels := [NodeLabel(raw[1])]
+    Loop raw.Length - 1 {
+        idx := raw[A_Index + 1]
+        nxt := Net.pts[idx]
+        lbl := NodeLabel(idx)
+        if (pts.Length >= 2) {
+            a := pts[pts.Length - 1], b := pts[pts.Length]
+            v1x := b[1] - a[1], v1y := b[2] - a[2]
+            v2x := nxt[1] - b[1], v2y := nxt[2] - b[2]
+            l1 := Sqrt(v1x * v1x + v1y * v1y)
+            l2 := Sqrt(v2x * v2x + v2y * v2y)
+            ; merge consecutive segments only when truly collinear (< ~1.1 deg) so curves are not clipped
+            if (l1 > 0 && l2 > 0 && (l1 + l2) < 160 && (v1x * v2x + v1y * v2y) > 0.9998 * l1 * l2) {
+                pts[pts.Length] := nxt
+                labels[labels.Length] := lbl
+                continue
+            }
+        }
+        pts.Push(nxt)
+        labels.Push(lbl)
+    }
+    WalkSegments(pts, labels)
+}
+
+WalkSegments(pts, labels) {
+    if (pts.Length < 2)
+        return
+    if Cfg.trace {
+        pathStr := ""
+        for lbl in labels
+            pathStr .= (pathStr = "" ? "" : " -> ") lbl
+        LogLine("TRACE WalkRoute " pathStr)
+        CaptureFrame("start_" labels[1])
+    }
+    St.moveCarry := 0
+    Loop pts.Length - 1 {
+        Move(pts[A_Index + 1][1] - pts[A_Index][1], pts[A_Index + 1][2] - pts[A_Index][2], false, labels[A_Index + 1])
+        if (Cfg.trace && A_Index < pts.Length - 1) {
+            tCap := NowMs()
+            CaptureFrame("wp_" labels[A_Index + 1])
+            St.moveCarry += NowMs() - tCap
+        }
+    }
+    St.moveCarry := 0
+    Hold([])
+    if Cfg.trace
+        CaptureFrame("wp_" labels[pts.Length])
+    FlushFrames()
+}
+
+; Walks a map vector cleanly without bowing off curved roads into the snow
+Move(dx, dy, tapE := false, label := "") {
+    ax := Abs(dx), ay := Abs(dy)
+    diag := Min(ax, ay) * 1.41421356 / Cfg.speed * 1000
+    straight := (Max(ax, ay) - Min(ax, ay)) / Cfg.speed * 1000
+    total := diag + straight
+    if (total < 12)
+        return
+    kx := dx > 0 ? "d" : "a"
+    ky := dy > 0 ? "s" : "w"
+    ks := ax >= ay ? kx : ky
+    n := Max(1, Round(total / 220))
+    dStep := diag / n
+    sStep := straight / n
+    if Cfg.trace
+        LogLine(Format("TRACE Move dx={:.1f} dy={:.1f} total={:.0f}ms n={} straight={:.0f}ms diag={:.0f}ms ks={} kx={} ky={}", dx, dy, total, n, sStep, dStep, ks, kx, ky))
+    sAcc := 0, dAcc := 0, carry := St.moveCarry, St.moveCarry := 0
+    Loop n {
+        sAcc += sStep, dAcc += dStep
+        sDo := (sAcc >= 18 || (A_Index = n && sAcc >= 10)) ? sAcc : 0
+        dDo := (dAcc >= 18 || (A_Index = n && dAcc >= 10)) ? dAcc : 0
+        if (sDo > 0)
+            sAcc := 0
+        if (dDo > 0)
+            dAcc := 0
+        phases := ax >= ay ? [[[ks], sDo], [[kx, ky], dDo]] : [[[kx, ky], dDo], [[ks], sDo]]
+        for ph in phases {
+            if (ph[2] <= 0)
+                continue
+            wait := Max(0, ph[2] - carry), carry := Max(0, carry - ph[2])
+            Hold(ph[1]), NapTap(wait, tapE)
+        }
+        if (Cfg.trace && Mod(A_Index, 2) = 0 && A_Index < n) {
+            tCap := NowMs()
+            CaptureFrame("mid_" (label != "" ? label : "seg") "_" A_Index)
+            carry += NowMs() - tCap
+        }
+    }
+}
+
+NapTap(ms, tapE) {
+    if !tapE {
+        Nap(ms)
+        return
+    }
+    tEnd := ActiveMs() + ms
+    while (ActiveMs() < tEnd) {
+        if St.paused
+            CheckPaused()
+        SendEvent "{e down}"
+        Nap(Min(40, Max(0, tEnd - ActiveMs())))
+        SendEvent "{e up}"
+        Nap(Min(40, Max(0, tEnd - ActiveMs())))
+    }
+}
+
+Hold(keys) {
+    want := Map()
+    for k in keys
+        if (k != "")
+            want[k] := true
+    drop := []
+    for k in St.held
+        if !want.Has(k)
+            drop.Push(k)
+    for k in drop {
+        SendEvent "{" k " up}"
+        St.held.Delete(k)
+    }
+    for k in want
+        if !St.held.Has(k) {
+            SendEvent "{" k " down}"
+            St.held[k] := true
+        }
+}
+
+ReleaseAll() {
+    for k in ["w", "a", "s", "d", "e", "Left", "Right"]
+        SendEvent "{" k " up}"
+    St.held := Map()
+}
+
+Tap(key) {
+    SendEvent "{" key " down}"
+    Nap(35)
+    SendEvent "{" key " up}"
+}
+
+ClickAt(x, y) {
+    tx := Round(x), ty := Round(y)
+    MouseMove tx, ty, 0
+    Nap(20)
+    MouseMove 2, 2, 0, "R"     ; trigger Roblox UI hover detection
+    Nap(15)
+    MouseMove -2, -2, 0, "R"
+    Nap(30)
+    Click "Down"
+    Nap(50)                    ; hold long enough for Roblox to register the frame
+    Click "Up"
+}
+
+ActiveMs() => NowMs() - St.pausedMs
+
+CheckPaused() {
+    if !St.paused
+        return 0
+    saved := []
+    for k in St.held
+        saved.Push(k)
+    turnKey := St.turnKeyHeld
+    tPause := NowMs()
+    ReleaseAll()
+    ToolTip "PAUSED - " FormatKeyLabel(Cfg.keyPause) " to resume, " FormatKeyLabel(Cfg.keyStop) " to stop", 10, 10
+    while (St.paused && !St.stop)
+        Sleep 50
+    if St.stop
+        throw StopRun("stop")
+    FocusGame()
+    if (turnKey != "")
+        SendEvent "{" turnKey " down}"
+    if saved.Length
+        Hold(saved)
+    dur := NowMs() - tPause
+    St.pausedMs += dur
+    return dur
+}
+
+Nap(ms) {
+    tEnd := ActiveMs() + ms
+    Loop {
+        if St.stop
+            throw StopRun("stop")
+        if St.paused
+            CheckPaused()
+        if (!St.handlingDisconnect && !St.paused && !St.stop && (NowMs() - St.lastDiscCheck >= 4000))
+            MaybeCheckDisconnect()
+        left := tEnd - ActiveMs()
+        if (left <= 0)
+            return
+        if (left > 25)
+            Sleep 10
+        else
+            DllCall("Sleep", "UInt", 1)
+    }
+}
+
+NowMs() {
+    static freq := 0
+    if !freq
+        DllCall("QueryPerformanceFrequency", "Int64*", &freq)
+    DllCall("QueryPerformanceCounter", "Int64*", &t := 0)
+    return t * 1000 / freq
+}
+
+; ------------------------------------------------------------ screen reading --
+
+GameRect() {
+    if !WinExist(Cfg.window)
+        throw Error("Roblox window not found.")
+    if !WinActive(Cfg.window)
+        throw Error("Roblox lost focus, so I stopped.")
+    WinGetClientPos &x, &y, &w, &h, Cfg.window
+    return {x: x, y: y, w: w, h: h}
+}
+
+ForceWindowSize(targetW := 800, targetH := 600) {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return
+    if (WinGetMinMax(hwnd) != 0) {
+        WinRestore hwnd
+        Sleep 80
+    }
+    WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+    if (cw = targetW && ch = targetH)
+        return
+    WinGetPos &wx, &wy, &ww, &wh, hwnd
+    if (ww = cw && wh = ch && cw >= A_ScreenWidth - 4 && ch >= A_ScreenHeight - 4) {
+        SendEvent "{F11}"
+        Sleep 180
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        WinGetPos &wx, &wy, &ww, &wh, hwnd
+    }
+    bw := Max(0, ww - cw), bh := Max(0, wh - ch)
+    newW := targetW + bw, newH := targetH + bh
+    nx := Max(0, Min(wx, A_ScreenWidth - newW))
+    ny := Max(0, Min(wy, A_ScreenHeight - newH))
+    WinMove nx, ny, newW, newH, hwnd
+    Sleep 60
+    if Cfg.trace {
+        WinGetClientPos &cx2, &cy2, &cw2, &ch2, hwnd
+        if (cw2 != targetW || ch2 != targetH)
+            LogLine(Format("TRACE ForceWindowSize got {}x{} (wanted {}x{})", cw2, ch2, targetW, targetH))
+    }
+}
+
+FocusGame() {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        throw Error("Roblox window not found.")
+    if WinActive(Cfg.window) {
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        if (cw = 800 && ch = 600)
+            return
+    }
+    WinActivate Cfg.window
+    if !WinWaitActive(Cfg.window, , 3)
+        throw Error("Could not focus Roblox.")
+    Sleep 100
+    ForceWindowSize(800, 600)
+    Sleep 50
+}
+
+; Brings Roblox back to the front if something else took focus, and reports it.
+EnsureRobloxFocus() {
+    if (!WinExist(Cfg.window) || WinActive(Cfg.window))
+        return
+    other := ""
+    try other := WinGetProcessName("A")
+    if (other = "")
+        other := "unknown"
+    LogLine("Roblox lost focus (active window: " other ") - bringing it back.")
+    try {
+        FocusGame()
+    } catch Error as err {
+        Webhook.Event("Focus", "Roblox lost focus - could not recover", "Focus was on " other ". " err.Message, 0xED4245, false, 60, true)
+        throw err
+    }
+    Webhook.Event("Focus", "Roblox lost focus - recovered", "Focus was on " other ". Roblox was brought back to the front at the start of the run.", 0xFAA61A, true, 60)
+}
+
+WarnNoAxe(reason) {
+    SoundBeep 700, 250
+    SoundBeep 500, 350
+    Note("WARNING: Axe may not be equipped! (" reason ") Equip your axe or press " FormatKeyLabel(Cfg.keyCalibrate) " to calibrate.", 7000)
+    Webhook.Event("Axe", "Axe may not be equipped", reason, 0xFAA61A, true, 120)
+}
+
+; OCR a part of the game window, given as fractions of its size
+ReadArea(fx, fy, fw, fh, scale) {
+    if St.stop
+        throw StopRun("stop")
+    r := GameRect()
+    w := Round(r.w * fw), h := Round(r.h * fh)
+    scale := Min(scale, (OCR.MaxImageDimension - 10) / Max(w, h))
+    return OCR.FromRect(Round(r.x + r.w * fx), Round(r.y + r.h * fy), w, h, {scale: scale})
+}
+
+; OCR a region upscaled with GDI+ (optional contrast: 1=soft, 2=crisp dark ink; >=10 binary thresh; >=1000 soft clamp; splitGap inserts gap at splitFx)
+ReadAreaSmooth(fx, fy, fw, fh, scale, contrast := 0, stretchX := 1.0, interp := 7, pad := -1, splitGap := 0, splitFx := 0.9325) {
+    if St.stop
+        throw StopRun("stop")
+    r := GameRect()
+    rx0 := Round(r.x + r.w * fx), ry0 := Round(r.y + r.h * fy)
+    w := Round(r.w * fw), h := Round(r.h * fh)
+    scale := Min(scale, (OCR.MaxImageDimension - 64) / Max((w + splitGap) * stretchX, h))
+    if ((scale <= 1.05 && splitGap <= 0 && contrast < 10) || !EnsureGdip())
+        return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+    hbm := OCR.CreateHBitmap(rx0, ry0, w, h, 0, 1)
+    if (pad < 0)
+        pad := (contrast > 0 || stretchX > 1.01 || splitGap > 0) ? 24 : 0
+    pSrc := 0, pWork := 0, pDst := 0, pGfx := 0, pWGfx := 0, pAttr := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pSrc) || !pSrc)
+        return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+    try {
+        wWork := w + (splitGap > 0 ? splitGap : 0)
+        splitX := (splitGap > 0) ? Max(1, Min(w - 1, Round(r.x + r.w * splitFx) - rx0)) : 0
+        if (splitX > 0) {
+            if (DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", wWork, "int", h, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &pWork) || !pWork)
+                return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+            if (DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", pWork, "ptr*", &pWGfx) || !pWGfx)
+                return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+            DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pWGfx, "int", 5)
+            DllCall("gdiplus\GdipGraphicsClear", "ptr", pWGfx, "uint", 0xFFFFFFFF)
+            DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pWGfx, "ptr", pSrc, "int", 0, "int", 0, "int", splitX, "int", h, "int", 0, "int", 0, "int", splitX, "int", h, "int", 2, "ptr", 0, "ptr", 0, "ptr", 0)
+            DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pWGfx, "ptr", pSrc, "int", splitX + splitGap, "int", 0, "int", w - splitX, "int", h, "int", splitX, "int", 0, "int", w - splitX, "int", h, "int", 2, "ptr", 0, "ptr", 0, "ptr", 0)
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", pWGfx), pWGfx := 0
+            pUse := pWork
+        } else {
+            wWork := w
+            pUse := pSrc
+        }
+        sW := Ceil(wWork * scale * stretchX), sH := Ceil(h * scale)
+        if (DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", sW + pad * 2, "int", sH + pad * 2, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &pDst) || !pDst)
+            return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+        if (DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", pDst, "ptr*", &pGfx) || !pGfx)
+            return OCR.FromRect(rx0, ry0, w, h, {scale: scale})
+        DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pGfx, "int", interp)
+        if (pad > 0)
+            DllCall("gdiplus\GdipGraphicsClear", "ptr", pGfx, "uint", 0xFFFFFFFF)
+        if (contrast >= 1000) {
+            th := contrast - 1000
+            loop h {
+                py := A_Index - 1
+                loop wWork {
+                    px := A_Index - 1
+                    argb := 0
+                    DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pUse, "int", px, "int", py, "uint*", &argb)
+                    lum := 0.299 * ((argb >> 16) & 0xFF) + 0.587 * ((argb >> 8) & 0xFF) + 0.114 * (argb & 0xFF)
+                    if (lum >= th)
+                        col := 0xFFFFFFFF
+                    else {
+                        g := Min(255, Max(0, Round((lum - 40) * 255.0 / (th - 40))))
+                        col := 0xFF000000 | (g << 16) | (g << 8) | g
+                    }
+                    DllCall("gdiplus\GdipBitmapSetPixel", "ptr", pUse, "int", px, "int", py, "uint", col)
+                }
+            }
+        } else if (contrast >= 10) {
+            loop h {
+                py := A_Index - 1
+                loop wWork {
+                    px := A_Index - 1
+                    argb := 0
+                    DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pUse, "int", px, "int", py, "uint*", &argb)
+                    lum := 0.299 * ((argb >> 16) & 0xFF) + 0.587 * ((argb >> 8) & 0xFF) + 0.114 * (argb & 0xFF)
+                    DllCall("gdiplus\GdipBitmapSetPixel", "ptr", pUse, "int", px, "int", py, "uint", (lum < contrast) ? 0xFF000000 : 0xFFFFFFFF)
+                }
+            }
+        } else if (contrast > 0 && !DllCall("gdiplus\GdipCreateImageAttributes", "ptr*", &pAttr) && pAttr) {
+            gain := (contrast >= 2) ? 5.5 : 2.0
+            bias := (contrast >= 2) ? -3.75 : -0.82
+            cm := Buffer(100, 0)
+            for row, wt in [0.299 * gain, 0.587 * gain, 0.114 * gain] {
+                off := (row - 1) * 20
+                NumPut("float", wt, "float", wt, "float", wt, cm, off)
+            }
+            NumPut("float", 1.0, cm, 72)
+            NumPut("float", bias, "float", bias, "float", bias, cm, 80)
+            NumPut("float", 1.0, cm, 96)
+            DllCall("gdiplus\GdipSetImageAttributesColorMatrix", "ptr", pAttr, "int", 0, "int", 1, "ptr", cm, "ptr", 0, "int", 0)
+        }
+        DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pGfx, "ptr", pUse, "int", pad, "int", pad, "int", sW, "int", sH, "int", 0, "int", 0, "int", wWork, "int", h, "int", 2, "ptr", pAttr, "ptr", 0, "ptr", 0)
+        DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx), pGfx := 0
+        return OCR.FromBitmap(pDst, {scale: 1})
+    } finally {
+        if pAttr
+            DllCall("gdiplus\GdipDisposeImageAttributes", "ptr", pAttr)
+        if pWGfx
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", pWGfx)
+        if pGfx
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx)
+        if pDst
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pDst)
+        if pWork
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pWork)
+        if pSrc
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pSrc)
+    }
+}
+
+OcrDigits(s) {
+    s := StrReplace(s, "I", "1", true)
+    s := StrReplace(s, "l", "1", true)
+    s := StrReplace(s, "i", "1", true)
+    s := StrReplace(s, "O", "0", true)
+    s := StrReplace(s, "o", "0", true)
+    s := StrReplace(s, "S", "5", true)
+    s := StrReplace(s, "s", "5", true)
+    s := StrReplace(s, "Z", "2", true)
+    s := StrReplace(s, "z", "2", true)
+    return StrReplace(s, "B", "8", true)
+}
+
+ParseListResult(result, allowBare := false) {
+    list := Map()
+    hasHash := Map()
+    inList := false
+    rawHouses := 0
+    for line in result.Lines {
+        if RegExMatch(line.Text, "i)(?:Delivery(\s*List)?|D[eo]l[il]v\w*\s*L[il]st)") {
+            inList := true
+            continue
+        }
+        if (inList && RegExMatch(line.Text, "i)\b(?:Rewards?|Advent|Part\s*2|Gifts?\s*Left)\b"))
+            break
+        if (allowBare && RegExMatch(line.Text, "i)l[i1]st|deliv|rewards?|advent|part|left"))
+            continue
+        isHouseLine := RegExMatch(line.Text, "i)(?:H[o0e][uv][saetcz3n][eo]|Heu[ta]e|Hsu[ea]e|H[o0e][uv][a-z\.]{1,2}(?=\s*#))") > 0
+        if (!inList && !isHouseLine && !allowBare)
+            continue
+        if (isHouseLine || RegExMatch(line.Text, "^\s*[-\*\x{2022}\x{2014}]"))
+            rawHouses += 1
+        rowText := RegExReplace(line.Text, "i)(#\s*[1-3])\s+([0-9])(?=\s*[x\x{00D7}*(])", "$1$2")
+        count := 1
+        if RegExMatch(rowText, "i)(?:\(\s*[x\x{00D7}*t]?|(?<=[0-9IlOSBiszZqQ])[rft7x\x{00D7}*]{1,2}|(?<!#)\s+[Ilitfr71|(\x{2018}\x{201C}]?[x\x{00D7}*])\s*([0-9IlOSBiszZ]+)\)?", &c) {
+            cd := OcrDigits(c[1])
+            if IsInteger(cd)
+                count := Integer(cd)
+        }
+        clean := RegExReplace(rowText, "i)\(.*$|(?<!#)(?:^|\s)[Ilitf1|(\x{2018}\x{201C}]?[x\x{00D7}*]\s*[0-9IlOSBiszZ]+\)?.*$|(?<=[0-9IlOSBiszZqQ])[rftx\x{00D7}*][x\x{00D7}*]?[0-9IlOSBiszZ]+.*$|(?<=[0-9IlOSBiszZqQ])7[0-9IlOSBiszZ]+.*$|(?<=[0-9]{2})[A-Za-z]+\)\s*$|(?:^\s*[x\x{00D7}*]?\s*[0-9IlOSBiszZ]+|\s+[0-9IlOSBiszZ]+)\)\s*$", "")
+        clean := RegExReplace(clean, "(#\s*[0-9IlOSBiszZqQ])['\x{2018}\x{2019}\x{60}]([0-9IlOSBiszZqQ])", "$1$2")
+        requireDigit := true
+        matchedHash := false
+        if RegExMatch(clean, "#\s*([0-9IlOSBiszZqQ]{1,3})(?=\s|$|\))", &m) {
+            digits := StrReplace(StrReplace(OcrDigits(m[1]), "q", "4", true), "Q", "4", true)
+            requireDigit := false
+            matchedHash := true
+            if !RegExMatch(m[1], "[0-9qQ]")
+                continue
+            if (StrLen(digits) = 3 && Integer(digits) > 38 && RegExMatch(SubStr(digits, 1, 1), "[04789]"))
+                digits := SubStr(digits, 2)
+            else if (StrLen(digits) = 3 && RegExMatch(digits, "^[1-3]14$"))
+                digits := SubStr(digits, 1, 1) "4"
+        } else if (isHouseLine && RegExMatch(clean, "(?:\s|[*+#])([0-9IlOSBiszZ]{1,2})\s*$", &m)) {
+            digits := OcrDigits(m[1])
+        } else if (isHouseLine && RegExMatch(clean, "\s([0-9IlOSBiszZ]{0,2}[0-9][0-9IlOSBiszZ]{0,2})\s*$", &m)) {
+            digits := OcrDigits(m[1])
+            if (StrLen(digits) = 3 && RegExMatch(SubStr(digits, 1, 1), "[0489]"))
+                digits := SubStr(digits, 2)
+            else if (StrLen(digits) = 3 && RegExMatch(digits, "^[1-3]14$"))
+                digits := SubStr(digits, 1, 1) "4"
+        } else if (allowBare && RegExMatch(clean, "^\s*[\#$*+E\-\x{2022}\x{2014}]?\s*([0-9IlOSBiszZ]{1,2})\s*$", &m)) {
+            digits := OcrDigits(m[1])
+        } else
+            continue
+        if (!IsInteger(digits) || (requireDigit && !RegExMatch(m[1], "[0-9]")))
+            continue
+        house := Integer(digits)
+        if !Data.houses.Has(house)
+            continue
+        list[house] := count
+        if matchedHash
+            hasHash[house] := true
+    }
+    return {list: list, hasHash: hasHash, rawHouses: rawHouses, sawHeader: inList, rawText: result.Text}
+}
+
+ListScanSpecs() => [
+    [0.874, 0.215, 0.114, 0.170, 0.694, 0, 1.35, 7],
+    [0.874, 0.215, 0.114, 0.170, 1.389, 0, 1.00, 7],
+    [0.874, 0.265, 0.114, 0.120, 0.694, 0, 1.35, 7],
+    [0.874, 0.215, 0.114, 0.170, 0.833, 120, 1.00, 7],
+    [0.874, 0.215, 0.114, 0.170, 1.111, 1150, 1.00, 7]
+]
+
+SampleInk(grid, h, w, fy, fx) {
+    if (fx < 0 || fx > w - 1 || fy < 0 || fy > h - 1)
+        return 0.0
+    x0 := Floor(fx), y0 := Floor(fy)
+    x1 := Min(w - 1, x0 + 1), y1 := Min(h - 1, y0 + 1)
+    dx := fx - x0, dy := fy - y0
+    r0 := grid[y0 + 1][x0 + 1] * (1 - dx) + grid[y0 + 1][x1 + 1] * dx
+    r1 := grid[y1 + 1][x0 + 1] * (1 - dx) + grid[y1 + 1][x1 + 1] * dx
+    return r0 * (1 - dy) + r1 * dy
+}
+
+; Detects a Delivery List row ending in '4' (#4/#14/#24/#34) directly from row pixels.
+; Returns 4, 14, 24, 34, or 0 if not a confident trailing-4 match.
+MatchHouseEndsIn4(pBox, y0, y1, bw) {
+    static tmpl1 := [
+        [0.36, 0.93], [0.99, 1.00], [0.97, 1.00], [0.36, 1.00],
+        [0.33, 1.00], [0.33, 1.00], [0.26, 0.95]
+    ]
+    static tmpl2 := [
+        [0.38, 0.91, 0.86, 0.23], [0.98, 0.83, 0.89, 0.88], [1.00, 0.17, 0.40, 1.00],
+        [0.33, 0.14, 0.86, 0.93], [0.30, 0.94, 0.99, 0.47], [0.98, 1.00, 0.81, 0.63],
+        [0.96, 1.00, 1.00, 0.99]
+    ]
+    static tmpl3 := [
+        [0.57, 0.95, 0.86, 0.25], [1.00, 0.78, 0.89, 0.88], [0.26, 0.46, 0.86, 0.85],
+        [0.00, 0.74, 1.00, 0.69], [0.67, 0.01, 0.49, 0.96], [1.00, 0.77, 0.89, 0.83],
+        [0.55, 0.94, 0.86, 0.24]
+    ]
+    bh := y1 - y0 + 1
+    if (bh < 5 || bw < 40)
+        return 0
+    ; 256-bin luminance histogram to normalize ink [0=cream bg, 1=dark ink]
+    hist := []
+    Loop 256
+        hist.Push(0)
+    raw := []
+    Loop bh {
+        py := A_Index - 1
+        row := []
+        Loop bw {
+            px := A_Index - 1
+            argb := 0
+            DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBox, "int", px, "int", y0 + py, "uint*", &argb)
+            l := 0.299 * ((argb >> 16) & 0xFF) + 0.587 * ((argb >> 8) & 0xFF) + 0.114 * (argb & 0xFF)
+            row.Push(l)
+            b := Max(1, Min(256, Round(l) + 1))
+            hist[b] += 1
+        }
+        raw.Push(row)
+    }
+    total := bw * bh
+    tInk := Floor(total * 0.02), tBg := Floor(total * 0.90)
+    acc := 0, ink := 0, bg := 255, gotInk := false, gotBg := false
+    Loop 256 {
+        acc += hist[A_Index]
+        if (!gotInk && acc >= tInk)
+            ink := A_Index - 1, gotInk := true
+        if (!gotBg && acc >= tBg)
+            bg := A_Index - 1, gotBg := true
+    }
+    span := Max(40.0, bg - ink)
+    grid := []
+    Loop bh {
+        ry := raw[A_Index]
+        row := []
+        Loop bw {
+            v := (bg - ry[A_Index]) / span
+            row.Push(v < 0 ? 0.0 : (v > 1 ? 1.0 : v))
+        }
+        grid.Push(row)
+    }
+    ; Find word runs using rows 1..bh-1 so 1px descenders from "(x2)" above cannot bridge gaps
+    rawRuns := []
+    inR := false, rs := 0
+    Loop bw {
+        px := A_Index - 1
+        hasInk := false
+        py := 2
+        while (py <= bh) {
+            if (grid[py][px + 1] > 0.35) {
+                hasInk := true
+                break
+            }
+            py += 1
+        }
+        if (hasInk && !inR)
+            inR := true, rs := px
+        else if (!hasInk && inR) {
+            inR := false
+            rawRuns.Push([rs, px - 1])
+        }
+    }
+    if inR
+        rawRuns.Push([rs, bw - 1])
+    ; Merge 1px internal gaps (keeps "House" and "#3 4" together; splits words on >=2 empty cols)
+    runs := []
+    for r in rawRuns {
+        if (runs.Length > 0 && (r[1] - runs[runs.Length][2] - 1) <= 1)
+            runs[runs.Length][2] := r[2]
+        else
+            runs.Push([r[1], r[2]])
+    }
+    idx := 1
+    if (runs.Length > 0 && runs[1][1] <= 4 && (runs[1][2] - runs[1][1]) <= 6) {
+        bx := runs[1][1], maxCol := 0.0
+        while (bx <= runs[1][2]) {
+            cSum := 0.0
+            Loop bh
+                cSum += grid[A_Index][bx + 1]
+            if (cSum / bh > maxCol)
+                maxCol := cSum / bh
+            bx += 1
+        }
+        if (maxCol > 0.70)
+            idx := 2
+    }
+    ; Skip optional left border and optional bullet dash '-' (may drop below threshold) before "House"
+    while (runs.Length >= idx + 2 && (runs[idx][2] - runs[idx][1]) <= Max(5, Round(bh * 0.8)))
+        idx += 1
+    if (runs.Length < idx + 1)
+        return 0
+    gx0 := runs[idx + 1][1], gx1 := runs[idx + 1][2]
+    if (gx1 - gx0 < 6)
+        return 0
+    ; Verify trailing '4' geometry by sweeping subpixel stemX near gx1
+    u := (bh - 1) / 6.0
+    bestOk := false, bestSc := -9.0, bestStem := gx1
+    dx := 0.0
+    while (dx <= 1.5) {
+        sx := gx1 - dx
+        sSum := 0.0, sMin := 1.0
+        Loop 7 {
+            sv := SampleInk(grid, bh, bw, (A_Index - 1) * u, sx)
+            sSum += sv
+            if (sv < sMin)
+                sMin := sv
+        }
+        sMean := sSum / 7.0
+        p1 := SampleInk(grid, bh, bw, 5.0 * u, sx - u)
+        p2 := SampleInk(grid, bh, bw, 5.0 * u, sx - 2.0 * u)
+        p3 := SampleInk(grid, bh, bw, 6.0 * u, sx - u)
+        p4 := SampleInk(grid, bh, bw, 6.0 * u, sx - 2.0 * u)
+        pMax := Max(Max(p1, p2), Max(p3, p4))
+        pAvg := (p1 + p2 + p3 + p4) / 4.0
+        b0 := SampleInk(grid, bh, bw, 4.0 * u, sx)
+        b1 := SampleInk(grid, bh, bw, 4.0 * u, sx - u)
+        b2 := SampleInk(grid, bh, bw, 4.0 * u, sx - 2.0 * u)
+        b3 := SampleInk(grid, bh, bw, 4.0 * u, sx - 3.0 * u)
+        bMin := Min(Min(b0, b1), Min(b2, b3))
+        bAvg := (b0 + b1 + b2 + b3) / 4.0
+        upGap := Min(SampleInk(grid, bh, bw, u, sx - u), SampleInk(grid, bh, bw, 2.0 * u, sx - u))
+        diag := Max(SampleInk(grid, bh, bw, 2.0 * u, sx - 2.0 * u), SampleInk(grid, bh, bw, 2.0 * u, sx - 2.5 * u))
+        sc := sMean + bAvg + diag - pAvg - upGap * 0.5
+        ok := (sMean >= 0.72 && sMin >= 0.35 && pMax <= 0.45 && pAvg <= 0.25 && bMin >= 0.50 && bAvg >= 0.68 && upGap <= 0.55 && diag >= 0.45 && sc >= 1.85)
+        if (ok && (!bestOk || sc > bestSc))
+            bestOk := true, bestSc := sc, bestStem := sx
+        dx += 0.25
+    }
+    if !bestOk
+        return 0
+    ; Locate the '#' -> digit valley right after '#'s right bar
+    vFrom := Max(gx0 + 3, Round(gx0 + 4.5 * u))
+    vTo := Min(bw - 1, Round(gx0 + 7.2 * u))
+    if (vTo < vFrom)
+        return 0
+    minCol := 9.0, valleyX := vFrom
+    vx := vFrom
+    while (vx <= vTo) {
+        cSum := 0.0
+        Loop bh
+            cSum += grid[A_Index][vx + 1]
+        cm := cSum / bh
+        if (cm < minCol)
+            minCol := cm, valleyX := vx
+        vx += 1
+    }
+    if (minCol > 0.30)
+        return 0
+    dStart := valleyX + 1
+    ; Verify '#' peak exists immediately left of the valley
+    peakL := 0.0
+    lx := Max(gx0, valleyX - 3)
+    while (lx < valleyX) {
+        cSum := 0.0
+        Loop bh
+            cSum += grid[A_Index][lx + 1]
+        cm := cSum / bh
+        if (cm > peakL)
+            peakL := cm
+        lx += 1
+    }
+    if (peakL < 0.58)
+        return 0
+    ; Classify prefix before '4': none (#4), '1' (#14), '2' (#24), or '3' (#34)
+    relW := (bestStem - dStart) / u
+    if (relW >= 2.0 && relW <= 4.1)
+        return 4
+    if (relW < 2.0)
+        return 0
+    ; Find best match among 1, 2, 3 allowing slight subpixel horizontal offset
+    mse1 := 9.0, mse2 := 9.0, mse3 := 9.0
+    for shift in [0.0, 0.5] {
+        xBase := dStart + shift
+        e1 := 0.0
+        Loop 7 {
+            r := A_Index
+            Loop 2 {
+                dv := SampleInk(grid, bh, bw, (r - 1) * u, xBase + (A_Index - 1) * u) - tmpl1[r][A_Index]
+                e1 += dv * dv
+            }
+        }
+        e1 /= 14.0
+        if (e1 < mse1)
+            mse1 := e1
+        e2 := 0.0, e3 := 0.0
+        Loop 7 {
+            r := A_Index
+            Loop 4 {
+                sv := SampleInk(grid, bh, bw, (r - 1) * u, xBase + (A_Index - 1) * u)
+                d2 := sv - tmpl2[r][A_Index], e2 += d2 * d2
+                d3 := sv - tmpl3[r][A_Index], e3 += d3 * d3
+            }
+        }
+        e2 /= 28.0, e3 /= 28.0
+        if (e2 < mse2)
+            mse2 := e2
+        if (e3 < mse3)
+            mse3 := e3
+    }
+    bestH := 14, bestE := 9.0, secE := 9.0
+    for c in [[14, mse1], [24, mse2], [34, mse3]] {
+        if (c[2] < bestE)
+            secE := bestE, bestE := c[2], bestH := c[1]
+        else if (c[2] < secE)
+            secE := c[2]
+    }
+    if (bestE <= 0.14 && (secE - bestE) >= 0.04)
+        return bestH
+    return 0
+}
+
+; Returns true only when the trailing digit of a row OCR'd as ending in '3' (#3/#13/#23/#33)
+; has strongly closed upper-left and lower-left arcs like an '8' (0/108 FP in cross-font tests).
+MatchTrailing8As3(pBox, y0, y1, bw) {
+    bh := y1 - y0 + 1
+    if (bh < 7 || bw < 40)
+        return false
+    hist := []
+    Loop 256
+        hist.Push(0)
+    raw := []
+    Loop bh {
+        py := A_Index - 1
+        row := []
+        Loop bw {
+            px := A_Index - 1
+            argb := 0
+            DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBox, "int", px, "int", y0 + py, "uint*", &argb)
+            l := 0.299 * ((argb >> 16) & 0xFF) + 0.587 * ((argb >> 8) & 0xFF) + 0.114 * (argb & 0xFF)
+            row.Push(l)
+            b := Max(1, Min(256, Round(l) + 1))
+            hist[b] += 1
+        }
+        raw.Push(row)
+    }
+    total := bw * bh
+    tInk := Floor(total * 0.02), tBg := Floor(total * 0.90)
+    acc := 0, ink := 0, bg := 255, gotInk := false, gotBg := false
+    Loop 256 {
+        acc += hist[A_Index]
+        if (!gotInk && acc >= tInk)
+            ink := A_Index - 1, gotInk := true
+        if (!gotBg && acc >= tBg)
+            bg := A_Index - 1, gotBg := true
+    }
+    span := Max(40.0, bg - ink)
+    grid := []
+    Loop bh {
+        ry := raw[A_Index]
+        row := []
+        Loop bw {
+            v := (bg - ry[A_Index]) / span
+            row.Push(v < 0 ? 0.0 : (v > 1 ? 1.0 : v))
+        }
+        grid.Push(row)
+    }
+    rawRuns := []
+    inR := false, rs := 0
+    Loop bw {
+        px := A_Index - 1
+        hasInk := false
+        py := 2
+        while (py <= bh) {
+            if (grid[py][px + 1] > 0.35) {
+                hasInk := true
+                break
+            }
+            py += 1
+        }
+        if (hasInk && !inR)
+            inR := true, rs := px
+        else if (!hasInk && inR) {
+            inR := false
+            rawRuns.Push([rs, px - 1])
+        }
+    }
+    if inR
+        rawRuns.Push([rs, bw - 1])
+    runs := []
+    for r in rawRuns {
+        if (runs.Length > 0 && (r[1] - runs[runs.Length][2] - 1) <= 1)
+            runs[runs.Length][2] := r[2]
+        else
+            runs.Push([r[1], r[2]])
+    }
+    idx := 1
+    if (runs.Length > 0 && runs[1][1] <= 4 && (runs[1][2] - runs[1][1]) <= 6) {
+        bx := runs[1][1], maxCol := 0.0
+        while (bx <= runs[1][2]) {
+            cSum := 0.0
+            Loop bh
+                cSum += grid[A_Index][bx + 1]
+            if (cSum / bh > maxCol)
+                maxCol := cSum / bh
+            bx += 1
+        }
+        if (maxCol > 0.70)
+            idx := 2
+    }
+    while (runs.Length >= idx + 2 && (runs[idx][2] - runs[idx][1]) <= Max(5, Round(bh * 0.8)))
+        idx += 1
+    if (runs.Length < idx + 1)
+        return false
+    gx0 := runs[idx + 1][1], gx1 := runs[idx + 1][2]
+    if (gx1 - gx0 < 6)
+        return false
+    ; Trim blank top/bottom rows strictly within the number run so vertical ratios match digit height
+    yTop := 0, yBot := bh - 1
+    while (yTop < yBot) {
+        mx := 0.0, px := gx0
+        while (px <= gx1) {
+            if (grid[yTop + 1][px + 1] > mx)
+                mx := grid[yTop + 1][px + 1]
+            px += 1
+        }
+        if (mx >= 0.35)
+            break
+        yTop += 1
+    }
+    while (yBot > yTop) {
+        mx := 0.0, px := gx0
+        while (px <= gx1) {
+            if (grid[yBot + 1][px + 1] > mx)
+                mx := grid[yBot + 1][px + 1]
+            px += 1
+        }
+        if (mx >= 0.35)
+            break
+        yBot -= 1
+    }
+    gh := yBot - yTop + 1
+    if (gh < 7)
+        return false
+    u := (gh - 1) / 6.0
+    sFrom := Max(gx0 + 1, gx1 - Round(5.2 * u))
+    sTo := Max(sFrom, gx1 - Round(2.8 * u))
+    minCol := 9.0, valX := sFrom
+    vx := sFrom
+    while (vx <= sTo) {
+        cSum := 0.0, py := yTop
+        while (py <= yBot) {
+            cSum += grid[py + 1][vx + 1]
+            py += 1
+        }
+        cm := cSum / gh
+        if (cm <= minCol)
+            minCol := cm, valX := vx
+        vx += 1
+    }
+    if (minCol > 0.35)
+        return false
+    dL := valX + 1
+    bestUp := 0.0, bestLo := 0.0
+    ox := 0.0
+    while (ox <= 0.81) {
+        lx := dL + ox
+        up := Max(SampleInk(grid, bh, bw, yTop + 1.6 * u, lx), SampleInk(grid, bh, bw, yTop + 2.0 * u, lx))
+        lo := Max(SampleInk(grid, bh, bw, yTop + 4.0 * u, lx), SampleInk(grid, bh, bw, yTop + 4.4 * u, lx))
+        if (Min(up, lo) >= 0.45 && Min(up, lo) > Min(bestUp, bestLo))
+            bestUp := up, bestLo := lo
+        ox += 0.2
+    }
+    return (bestUp >= 0.55 && bestLo >= 0.55)
+}
+
+ExtractOcrQty(rawTexts) {
+    qtyVotes := Map()
+    for txt in rawTexts {
+        if RegExMatch(txt, "i)(?:\(\s*[x\x{00D7}*t]|[x\x{00D7}*])\s*([0-9IlOSBiszZ]+)\)?", &c) {
+            cd := OcrDigits(c[1])
+            if (IsInteger(cd) && Integer(cd) >= 1 && Integer(cd) <= 9) {
+                q := Integer(cd)
+                qtyVotes[q] := qtyVotes.Has(q) ? qtyVotes[q] + 1 : 1
+            }
+        }
+    }
+    bestQ := 1, bestV := 0
+    for q, vc in qtyVotes {
+        if (vc > bestV || (vc = bestV && q > bestQ))
+            bestQ := q, bestV := vc
+    }
+    return bestQ
+}
+
+ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
+    if !EnsureGdip()
+        return 0
+    r := GameRect()
+    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.195)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.190)
+    hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
+    pBox := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
+        return 0
+    bands := []
+    try {
+        xStart := Round(bw * 0.05), xEnd := Round(bw * 0.86)
+        scanW := xEnd - xStart + 1
+        minDark := Max(4, Round(bw * 0.075)), maxDark := Max(25, Round(bw * 0.55))
+        minCream := Max(10, Round(bw * 0.14))
+        minTitleRed := Max(18, Round(scanW * 0.27))
+        minTitleHiRed := Max(10, Round(scanW * 0.22))
+        minTitleCream := Max(6, Round(scanW * 0.10))
+        minScrollFill := Round(scanW * 0.72)
+        borderDark := Round(scanW * 0.85)
+        inBand := false, rStart := 0, titleRows := 0, sawTitle := false
+        loop bh {
+            py := A_Index - 1
+            dark := 0, red := 0, hiRed := 0, cream := 0
+            x := xStart
+            while (x <= xEnd) {
+                argb := 0
+                DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBox, "int", x, "int", py, "uint*", &argb)
+                rC := (argb >> 16) & 0xFF, gC := (argb >> 8) & 0xFF, bC := argb & 0xFF
+                if (0.299 * rC + 0.587 * gC + 0.114 * bC < 155)
+                    dark += 1
+                if (rC > gC + 40 && rC > bC + 40) {
+                    red += 1
+                    if (rC >= 165)
+                        hiRed += 1
+                }
+                if (rC >= 220 && gC >= 205 && bC >= 175 && rC >= bC + 15)
+                    cream += 1
+                x += 1
+            }
+            if (!sawTitle) {
+                if (red >= minTitleRed && hiRed >= minTitleHiRed && cream >= minTitleCream && (red + cream) >= minScrollFill) {
+                    titleRows += 1
+                    if (titleRows >= 2)
+                        sawTitle := true
+                } else {
+                    titleRows := 0
+                }
+            }
+            ; stop at the scroll's bottom dark outline so scenery below cannot be counted as house rows
+            if (sawTitle && red < 5 && dark >= borderDark) {
+                if (inBand && py - rStart >= 4)
+                    bands.Push([rStart, py - 1])
+                inBand := false
+                if (bands.Length > 0)
+                    break
+                sawTitle := false, titleRows := 0
+            }
+            isText := (sawTitle && cream >= minCream && dark >= minDark && dark < maxDark && red < 5 && (cream + dark) >= minScrollFill)
+            if (isText && !inBand)
+                inBand := true, rStart := py
+            else if (!isText && inBand) {
+                inBand := false
+                if (py - rStart >= 4)
+                    bands.Push([rStart, py - 1])
+            }
+        }
+        if (inBand && bh - rStart >= 4)
+            bands.Push([rStart, bh - 1])
+        baseScale := 4 * 1080 / r.h
+        for rowIdx, b in bands {
+            fyBand := (by0 - r.y + Max(0, b[1] - 1)) / r.h
+            fhBand := (b[2] - b[1] + 3) / r.h
+            matched := false
+            votes := Map(), voteClasses := Map(), smoothVotes := Map(), hashVotes := Map(), unsplitVotes := Map(), strongVotes := Map(), firstIdx := Map(), bestQty := Map(), rowTexts := []
+            passes := [[1150, 1.250, 0, 7], [0, 1.250, 0, 7], [0, 1.250, 3, 7], [120, 0.833, 0, 7], [1150, 1.111, 0, 7], [0, 1.111, 3, 7], [120, 0.833, 3, 7], [1150, 1.250, 3, 7], [1115, 1.000, 3, 7], [1115, 0.833, 3, 7], [105, 0.556, 3, 7], [85, 0.833, 3, 5]]
+            for pass in passes {
+                pIdx := A_Index
+                sc := Min(12.0, Max(2.4, baseScale * pass[2]))
+                res := ReadAreaSmooth(0.874, fyBand, 0.112, fhBand, sc, pass[1], 1.00, pass[4], 24, pass[3], 0.9325)
+                snap := ParseListResult(res, false)
+                if (snap.rawText != "") {
+                    rowTexts.Push(snap.rawText)
+                    if (Cfg.trace || Cfg.traceOcrFail)
+                        traceLog .= " [R" rowIdx "p" pIdx ":" StrReplace(snap.rawText, "`n", " | ") "]"
+                }
+                if (pass[3] > 0 && RegExMatch(snap.rawText, "#\s*[1-3]\s+[0-9]"))
+                    continue
+                if (snap.list.Count > 0) {
+                    cls := (pass[1] = 0) ? "s" : (pass[1] >= 1000 ? "c" : "b")
+                    for k, v in snap.list {
+                        votes[k] := votes.Has(k) ? votes[k] + 1 : 1
+                        if (pass[1] = 0)
+                            smoothVotes[k] := smoothVotes.Has(k) ? smoothVotes[k] + 1 : 1
+                        if (pass[3] = 0)
+                            unsplitVotes[k] := unsplitVotes.Has(k) ? unsplitVotes[k] + 1 : 1
+                        if (pass[1] = 0 || pass[1] = 1150)
+                            strongVotes[k] := strongVotes.Has(k) ? strongVotes[k] + 1 : 1
+                        if !firstIdx.Has(k)
+                            firstIdx[k] := pIdx
+                        if (snap.hasHash.Has(k))
+                            hashVotes[k] := hashVotes.Has(k) ? hashVotes[k] + 1 : 1
+                        if !voteClasses.Has(k)
+                            voteClasses[k] := Map()
+                        voteClasses[k][cls] := 1
+                        bestQty[k] := bestQty.Has(k) ? Max(bestQty[k], v) : v
+                    }
+                    topH := 0, topV := 0, topC := 0, secV := 0
+                    for k, vc in votes {
+                        cc := voteClasses[k].Count
+                        if (vc > topV || (vc = topV && cc > topC))
+                            secV := topV, topH := k, topV := vc, topC := cc
+                        else if (vc > secV)
+                            secV := vc
+                    }
+                    ; fast exit when 2+ contrast modes agree with no rival, or decisive lead
+                    if (topH >= 1 && topH <= 3 && pIdx < 8)
+                        continue    ; "#3" may really be "#37"/"#27"/"#17" with a lost thin 7: keep reading
+                    if ((topV >= 2 && topC >= 2 && secV = 0) || (topV >= 4 && topV >= secV + 2 && topC >= 2))
+                        break
+                }
+            }
+            if (votes.Count > 0) {
+                winH := 0, winV := -1, winHasH := -1, winC := -1, winS := -1, winU := -1, winSt := -1, winF := 999
+                for k, vc in votes {
+                    hh := hashVotes.Has(k) ? 1 : 0
+                    cc := voteClasses[k].Count
+                    sv := smoothVotes.Has(k) ? smoothVotes[k] : 0
+                    uv := unsplitVotes.Has(k) ? unsplitVotes[k] : 0
+                    stv := strongVotes.Has(k) ? strongVotes[k] : 0
+                    fi := firstIdx.Has(k) ? firstIdx[k] : 999
+                    ; tie-break by hash -> contrast modes -> smooth -> unsplit -> non-eroded (0/1150) -> earliest pass (never numeric key order!)
+                    better := (vc > winV)
+                    if (!better && vc = winV) {
+                        if (hh != winHasH)
+                            better := (hh > winHasH)
+                        else if (cc != winC)
+                            better := (cc > winC)
+                        else if (sv != winS)
+                            better := (sv > winS)
+                        else if (uv != winU)
+                            better := (uv > winU)
+                        else if (stv != winSt)
+                            better := (stv > winSt)
+                        else if (fi != winF)
+                            better := (fi < winF)
+                    }
+                    if better
+                        winH := k, winV := vc, winHasH := hh, winC := cc, winS := sv, winU := uv, winSt := stv, winF := fi
+                }
+                if (winH >= 1 && winH <= 3 && votes.Has(winH * 10 + 7) && hashVotes.Has(winH * 10 + 7)) {
+                    LogLine("TRACE row " rowIdx ": #" winH " had a '#" (winH * 10 + 7) "' read in another pass - using #" (winH * 10 + 7))
+                    bestQty[winH * 10 + 7] := Max(bestQty[winH * 10 + 7], bestQty[winH])
+                    winH := winH * 10 + 7
+                }
+                if (Mod(winH, 10) != 4 && (winC = 1 || !hashVotes.Has(winH)) && (h4 := MatchHouseEndsIn4(pBox, b[1], b[2], bw))) {
+                    q4 := Max(bestQty[winH], ExtractOcrQty(rowTexts))
+                    list[h4] := q4
+                    if (Cfg.trace || Cfg.traceOcrFail)
+                        traceLog .= " [R" rowIdx "g4:#" h4 (q4 > 1 ? "x" q4 : "") "]"
+                } else if ((winH = 3 || winH = 13 || winH = 23 || winH = 33) && MatchTrailing8As3(pBox, b[1], b[2], bw)) {
+                    list[winH + 5] := bestQty[winH]
+                    if (Cfg.trace || Cfg.traceOcrFail)
+                        traceLog .= " [R" rowIdx "g8:#" (winH + 5) "]"
+                } else {
+                    list[winH] := bestQty[winH]
+                }
+                matched := true
+            }
+            if (!matched && (h4 := MatchHouseEndsIn4(pBox, b[1], b[2], bw))) {
+                q4 := ExtractOcrQty(rowTexts)
+                list[h4] := q4
+                matched := true
+                if (Cfg.trace || Cfg.traceOcrFail)
+                    traceLog .= " [R" rowIdx "g4:#" h4 (q4 > 1 ? "x" q4 : "") "]"
+            }
+            if !matched {
+                ; retry without the 1px top pad so the 'y' descender in "Delivery List" cannot clip row 1 digits
+                fyNoTop := (by0 - r.y + b[1]) / r.h
+                fhNoTop := (b[2] - b[1] + 2) / r.h
+                nVotes := Map(), nClasses := Map(), nSmooth := Map(), nHash := Map(), nUnsplit := Map(), nFirst := Map(), nQty := Map()
+                for pass in [[0, 1.111, 0, 7, 1.2], [0, 0.694, 0, 7, 1.0], [140, 0.694, 0, 7, 1.2], [0, 1.111, 3, 7, 1.2], [0, 0.694, 3, 7, 1.0], [140, 0.694, 3, 7, 1.2]] {
+                    pIdx := A_Index
+                    sc := Min(12.0, Max(2.4, baseScale * pass[2]))
+                    res := ReadAreaSmooth(0.874, fyNoTop, 0.112, fhNoTop, sc, pass[1], pass[5], pass[4], 24, pass[3], 0.9325)
+                    snap := ParseListResult(res, false)
+                    if (snap.rawText != "") {
+                        rowTexts.Push(snap.rawText)
+                        if (Cfg.trace || Cfg.traceOcrFail)
+                            traceLog .= " [R" rowIdx "n" pIdx ":" StrReplace(snap.rawText, "`n", " | ") "]"
+                    }
+                    if (pass[3] > 0 && RegExMatch(snap.rawText, "#\s*[1-3]\s+[0-9]"))
+                        continue
+                    if (snap.list.Count > 0) {
+                        cls := (pass[1] = 0) ? "s" : "b"
+                        for k, v in snap.list {
+                            nVotes[k] := nVotes.Has(k) ? nVotes[k] + 1 : 1
+                            if (pass[1] = 0)
+                                nSmooth[k] := nSmooth.Has(k) ? nSmooth[k] + 1 : 1
+                            if (pass[3] = 0)
+                                nUnsplit[k] := nUnsplit.Has(k) ? nUnsplit[k] + 1 : 1
+                            if !nFirst.Has(k)
+                                nFirst[k] := pIdx
+                            if (snap.hasHash.Has(k))
+                                nHash[k] := nHash.Has(k) ? nHash[k] + 1 : 1
+                            if !nClasses.Has(k)
+                                nClasses[k] := Map()
+                            nClasses[k][cls] := 1
+                            nQty[k] := nQty.Has(k) ? Max(nQty[k], v) : v
+                        }
+                        topV := 0, topC := 0, secV := 0
+                        for k, vc in nVotes {
+                            cc := nClasses[k].Count
+                            if (vc > topV || (vc = topV && cc > topC))
+                                secV := topV, topV := vc, topC := cc
+                            else if (vc > secV)
+                                secV := vc
+                        }
+                        if (topV >= 2 && topC >= 2 && secV = 0)
+                            break
+                    }
+                }
+                if (nVotes.Count > 0) {
+                    winH := 0, winV := -1, winHasH := -1, winC := -1, winS := -1, winU := -1, winF := 999
+                    for k, vc in nVotes {
+                        hh := nHash.Has(k) ? 1 : 0
+                        cc := nClasses[k].Count
+                        sv := nSmooth.Has(k) ? nSmooth[k] : 0
+                        uv := nUnsplit.Has(k) ? nUnsplit[k] : 0
+                        fi := nFirst.Has(k) ? nFirst[k] : 999
+                        better := (vc > winV)
+                        if (!better && vc = winV) {
+                            if (hh != winHasH)
+                                better := (hh > winHasH)
+                            else if (cc != winC)
+                                better := (cc > winC)
+                            else if (sv != winS)
+                                better := (sv > winS)
+                            else if (uv != winU)
+                                better := (uv > winU)
+                            else if (fi != winF)
+                                better := (fi < winF)
+                        }
+                        if better
+                            winH := k, winV := vc, winHasH := hh, winC := cc, winS := sv, winU := uv, winF := fi
+                    }
+                    if ((winH = 3 || winH = 13 || winH = 23 || winH = 33) && MatchTrailing8As3(pBox, b[1], b[2], bw)) {
+                        list[winH + 5] := nQty[winH]
+                        if (Cfg.trace || Cfg.traceOcrFail)
+                            traceLog .= " [R" rowIdx "ng8:#" (winH + 5) "]"
+                    } else {
+                        list[winH] := nQty[winH]
+                    }
+                } else if (Cfg.trace || Cfg.traceOcrFail) {
+                    traceLog .= " [R" rowIdx "miss:y" b[1] ".." b[2] "]"
+                }
+            }
+            if (stopAtHouse > 0 && list.Has(stopAtHouse))
+                break
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBox)
+    }
+    return bands.Length
+}
+
+ReadListSpec(spec) {
+    r := GameRect()
+    baseScale := 4 * 1080 / r.h
+    listScale := Min(12.0, Max(2.4, baseScale * spec[5]))
+    allowBare := (spec.Length >= 9 && spec[9])
+    pad := allowBare ? 28 : -1
+    if (spec[6] < 0)
+        result := ReadArea(spec[1], spec[2], spec[3], spec[4], Round(listScale))
+    else
+        result := ReadAreaSmooth(spec[1], spec[2], spec[3], spec[4], listScale, spec[6], spec[7], spec[8], pad)
+    return ParseListResult(result, allowBare)
+}
+
+; returns Map(houseNumber -> gift count)
+ReadList() {
+    list := Map()
+    maxRaw := 0
+    fullMaxRaw := 0
+    lastTrace := ""
+    Loop 2 {
+        traceLog := ""
+        rowMax := ReadListRows(list, &traceLog)
+        if (rowMax > maxRaw)
+            maxRaw := rowMax
+        if (rowMax > fullMaxRaw)
+            fullMaxRaw := rowMax
+        ; only fall back to unsplit multi-row specs when dynamic row reader missed a row
+        sawAnyScroll := (rowMax > 0)
+        if (list.Count = 0 || list.Count < maxRaw) {
+            for spec in ListScanSpecs() {
+                if (spec.Length >= 9 && spec[9] && maxRaw = 0)
+                    continue
+                snap := ReadListSpec(spec)
+                if ((Cfg.trace || Cfg.traceOcrFail) && A_Index > 0)
+                    traceLog .= " [" A_Index ":" StrReplace(snap.rawText, "`n", " | ") "]"
+                if (snap.sawHeader || snap.rawHouses > 0 || snap.list.Count > 0)
+                    sawAnyScroll := true
+                if (snap.rawHouses > maxRaw)
+                    maxRaw := snap.rawHouses
+                if (spec[4] >= 0.05 && snap.rawHouses > fullMaxRaw)
+                    fullMaxRaw := snap.rawHouses
+                if (list.Count = 0 && snap.list.Count > 0 && snap.list.Count >= maxRaw) {
+                    list := snap.list
+                    break
+                }
+                for k, v in snap.list {
+                    if list.Has(k)
+                        continue
+                    ; never let an unsplit fallback add a 1-digit prefix (e.g. #2) of an already-parsed 2-digit house (#24/#26)
+                    if (k >= 1 && k <= 3) {
+                        hasPrefix := false
+                        for ek, _ in list {
+                            if (ek >= k * 10 && ek < (k + 1) * 10) {
+                                hasPrefix := true
+                                break
+                            }
+                        }
+                        if hasPrefix
+                            continue
+                    }
+                    list[k] := v
+                }
+                if (maxRaw = 0 && !sawAnyScroll)
+                    break
+                if (list.Count > 0 && list.Count >= maxRaw && (spec[4] >= 0.05 || (fullMaxRaw > 0 && list.Count >= fullMaxRaw)))
+                    break
+            }
+        }
+        if (list.Count > maxRaw && maxRaw > 0) {
+            for d in [1, 2, 3] {
+                if (list.Has(d)) {
+                    for k, _ in list {
+                        if (k >= d * 10 && k < (d + 1) * 10) {
+                            list.Delete(d)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if (Cfg.trace && list.Count > 0)
+            LogLine("TRACE ReadList ok=" list.Count " raw=" maxRaw " full=" fullMaxRaw traceLog)
+        if (!list.Count && A_Index = 1 && EnsureClassGuiClosed()) {
+            Nap(100)
+            continue
+        }
+        if (!list.Count && !sawAnyScroll) {
+            if Cfg.trace
+                LogLine("TRACE ReadList empty" traceLog)
+            break
+        }
+        if (Cfg.trace && (list.Count = 0 || list.Count < maxRaw)) {
+            if (list.Count = 0 && A_Index = 2)
+                LogLine("TRACE ReadList empty" traceLog)
+            FlushFrames()
+            try {
+                dir := DebugFramesDir()
+                if !St.dirReset {
+                    DirCreate dir
+                    try FileDelete dir "\*.png"
+                    St.dirReset := true
+                }
+                r := GameRect()
+                hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.195), Round(r.w * 0.145), Round(r.h * 0.185), 0, 1)
+                SaveHBitmapPng(hbm, dir "\fail_list.png")
+            }
+        }
+        if (Cfg.traceOcrFail && (list.Count = 0 || (maxRaw > 0 && list.Count < maxRaw))) {
+            reason := (list.Count = 0) ? "unreadable_list (0/" maxRaw " rows)" : "partial_list (" list.Count "/" maxRaw " rows)"
+            SaveFailedOcr(reason, FormatHouseList(list), traceLog)
+        }
+        lastTrace := traceLog
+        if list.Count
+            break
+        Nap(100)
+    }
+    St.lastListTrace := lastTrace
+    St.lastListHouses := FormatHouseList(list)
+    if (maxRaw > 0)
+        St.lastRawHouses := maxRaw
+    else if (list.Count > 0)
+        St.lastRawHouses := Max(St.lastRawHouses, list.Count)
+    else
+        St.lastRawHouses := 0
+    return list
+}
+
+AxeToastState(text) {
+    if (text = "")
+        return ""
+    ; Reject "unequipped" variants FIRST (including split "Un equipped", "un-equipped", "ln equipped", "nequipped")
+    if RegExMatch(text, "i)(?:^|[\s\-_'.,!])(?:[uvl1i]n|n)[\s\-_']*e?qu?[il1]p")
+        return "unequipped"
+    if RegExMatch(text, "i)\bequ?[il1]pp?ed\b.{0,40}\bax[eoc3]?\b")
+        return "equipped"
+    return ""
+}
+
+AxeEquippedTextMatch(text) => (AxeToastState(text) = "equipped")
+
+ReadAxeToast() {
+    scale := Min(3, Max(2.0, 2.0 * 1080 / GameRect().h))
+    return ReadAreaSmooth(0.15, 0.77, 0.70, 0.12, scale).Text
+}
+
+; Isolates white toast text with dark border (maps crisp white fill -> black ink on white bg)
+ReadAxeToastWhite() {
+    if St.stop
+        throw StopRun("stop")
+    if !EnsureGdip()
+        return ""
+    r := GameRect()
+    rx0 := Round(r.x + r.w * 0.15), ry0 := Round(r.y + r.h * 0.77)
+    w := Round(r.w * 0.70), h := Round(r.h * 0.12)
+    scale := Min(3.0, Max(2.0, 2.0 * 1080 / r.h))
+    hbm := OCR.CreateHBitmap(rx0, ry0, w, h, 0, 1)
+    pSrc := 0, pDst := 0, pGfx := 0, locked := false
+    bmd := Buffer(32, 0), rect := Buffer(16, 0)
+    NumPut("int", 0, "int", 0, "int", w, "int", h, rect)
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pSrc) || !pSrc)
+        return ""
+    try {
+        if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pSrc, "ptr", rect, "uint", 3, "int", 0x26200A, "ptr", bmd)
+            return ""
+        locked := true
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        loop h {
+            row := scan0 + (A_Index - 1) * stride
+            loop w {
+                off := row + (A_Index - 1) * 4
+                bC := NumGet(off, 0, "uchar"), gC := NumGet(off, 1, "uchar"), rC := NumGet(off, 2, "uchar")
+                mx := Max(rC, Max(gC, bC)), mn := Min(rC, Min(gC, bC))
+                isWhite := (mn >= 200 && (mx - mn) <= 35)
+                NumPut("uint", isWhite ? 0xFF000000 : 0xFFFFFFFF, off)
+            }
+        }
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pSrc, "ptr", bmd), locked := false
+        sW := Ceil(w * scale), sH := Ceil(h * scale), pad := 16
+        if (DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", sW + pad * 2, "int", sH + pad * 2, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &pDst) || !pDst)
+            return ""
+        if (DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", pDst, "ptr*", &pGfx) || !pGfx)
+            return ""
+        DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pGfx, "int", 7)
+        DllCall("gdiplus\GdipGraphicsClear", "ptr", pGfx, "uint", 0xFFFFFFFF)
+        DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pGfx, "ptr", pSrc, "int", pad, "int", pad, "int", sW, "int", sH, "int", 0, "int", 0, "int", w, "int", h, "int", 2, "ptr", 0, "ptr", 0, "ptr", 0)
+        DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx), pGfx := 0
+        return OCR.FromBitmap(pDst, {scale: 1}).Text
+    } finally {
+        if locked
+            DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pSrc, "ptr", bmd)
+        if pGfx
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx)
+        if pDst
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pDst)
+        if pSrc
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pSrc)
+    }
+}
+
+PollAxeToast(&lastText) {
+    raw := ReadAxeToast()
+    if (raw != "")
+        lastText := raw
+    s1 := AxeToastState(raw)
+    if (s1 = "unequipped" || s1 = "equipped")
+        return s1
+    masked := ReadAxeToastWhite()
+    if (masked != "")
+        lastText := masked
+    s2 := AxeToastState(masked)
+    if (s2 = "unequipped" || s2 = "equipped")
+        return s2
+    return ""
+}
+
+EquipAxe() {
+    axeKey := BaseKeyName(Cfg.keyAxe)
+    if (axeKey = "")
+        axeKey := "1"
+    Note("Equipping axe (key " FormatKeyLabel(axeKey) ")...")
+    lastText := ""
+    sawUnequipped := false
+    presses := 0
+    maxPresses := 2
+    while (presses < maxPresses) {
+        Tap(axeKey)
+        presses += 1
+        Nap((sawUnequipped && presses > 1) ? 300 : 120)
+        state := ""
+        Loop 3 {
+            res := PollAxeToast(&lastText)
+            if (res != "") {
+                state := res
+                break
+            }
+            Nap(80)
+        }
+        if (state = "equipped") {
+            St.axeEquipped := true
+            Note("Axe equipped confirmed.")
+            return true
+        }
+        if (state = "unequipped") {
+            if Cfg.trace
+                LogLine("TRACE EquipAxe saw unequipped (press=" presses ") [" StrReplace(lastText, "`n", " | ") "] - pressing " FormatKeyLabel(axeKey) " again")
+            sawUnequipped := true
+            if (presses = maxPresses && maxPresses < 3)
+                maxPresses := 3
+            Nap(60)
+            continue
+        }
+        Nap(60)
+    }
+    if Cfg.trace
+        LogLine("TRACE EquipAxe miss presses=" presses " sawUnequipped=" (sawUnequipped ? 1 : 0) " last=[" StrReplace(lastText, "`n", " | ") "]")
+    if sawUnequipped
+        Note("WARNING: Axe was toggled back on after unequip, but OCR could not confirm the second toast.", 7000)
+    else
+        WarnNoAxe("Could not confirm axe equipped via OCR.")
+    return false
+}
+
+ClassGuiTextMatch(text) {
+    return RegExMatch(text, "i)c[l1]ass\s*chances|your\s*c[l1]asses|c[l1]ass\s*perks|auto\s*ro[l1]{2}|buy\s*ro[l1]{2}s|santa\s*bags|pick\s*a\s*c[l1]ass") > 0
+}
+
+ClassGuiOpen() {
+    r := GameRect()
+    scale := Min(3.0, Max(1.5, 1.5 * 1080 / r.h))
+    leftTxt := ReadAreaSmooth(0.00, 0.19, 0.27, 0.12, scale).Text
+    if ClassGuiTextMatch(leftTxt)
+        return true
+    rightTxt := ReadAreaSmooth(0.73, 0.19, 0.27, 0.26, scale).Text
+    if ClassGuiTextMatch(rightTxt)
+        return true
+    botTxt := ReadAreaSmooth(0.25, 0.80, 0.50, 0.17, scale).Text
+    return ClassGuiTextMatch(botTxt)
+}
+
+EnsureClassGuiClosed() {
+    if !ClassGuiOpen()
+        return false
+    Note("Class GUI detected - closing it...")
+    FocusGame()
+    r := GameRect()
+    ; red X close button in top-right corner of the Classes modal (measured from 133_wp_station)
+    for pt in [[0.9646, 0.1319], [0.9625, 0.1350], [0.9670, 0.1300]] {
+        ClickAt(r.x + r.w * pt[1], r.y + r.h * pt[2])
+        Nap(150)
+        if !ClassGuiOpen() {
+            LogLine("Class GUI closed.")
+            return true
+        }
+    }
+    LogLine("WARNING: Class GUI still detected after close clicks.")
+    return false
+}
+
+NoGiftsTextMatch(text) {
+    return RegExMatch(text, "i)no\s*g[il1]fts?\s*[l1]eft|there\s*are\s*no\s*g[il1]fts?|come\s*back\s*[l1]ater|(?<![0-9])[0O]\s*G[il1]fts?\s*[l1]eft") > 0
+}
+
+NoGiftsLeft(toastOnly := false) {
+    toastScale := Min(3, Max(2.0, 2.0 * 1080 / GameRect().h))
+    toastText := ReadAreaSmooth(0.12, 0.72, 0.76, 0.18, toastScale).Text
+    if NoGiftsTextMatch(toastText)
+        return true
+    if toastOnly
+        return false
+    scale := Min(3, Max(1.5, 1.5 * 1080 / GameRect().h))
+    text := ReadAreaSmooth(0.0, 0.10, 1.0, 0.80, scale).Text
+    if NoGiftsTextMatch(text)
+        return true
+    if (Cfg.trace && (InStr(toastText, "gift") || InStr(toastText, "later") || InStr(text, "Gift")))
+        LogLine("TRACE NoGiftsLeft saw=[" StrReplace(toastText, "`n", " | ") "] [" StrReplace(text, "`n", " | ") "]")
+    return false
+}
+
+; player list rows show large stat values such as "371SPG" or "130.16se"
+TabListOpen() {
+    text := ReadArea(0.20, 0.18, 0.60, 0.62, 1.5).Text
+    if InStr(text, "House")    ; the delivery list also has numbers like these
+        return false
+    count := 0
+    at := 1
+    while (at := RegExMatch(text, "(?<![\w.,])\d[\d.,]*[A-Za-z]{2,6}(?!\w)", &m, at)) {
+        count += 1
+        at += m.Len
+    }
+    return count >= 2
+}
+
+CloseTabList() {
+    if !TabListOpen()
+        return
+    Note("Player list is open - closing it with Tab...")
+    FocusGame()
+    Tap("Tab")
+    Nap(300)
+    if TabListOpen() {
+        Tap("Tab")    ; nothing changed, so put it back the way it was
+        Nap(150)
+        LogLine("WARNING: Could not close the player list.")
+    }
+}
+
+MenuOpenTextMatch(text) {
+    return RegExMatch(text, "i)Te[l1]eport|Chr[il]stmas\s*Event") > 0
+        || (RegExMatch(text, "i)\bSpawn\b") > 0 && RegExMatch(text, "i)\b(?:Event|Maps|Search)\b") > 0)
+}
+
+MenuOpen() {
+    text := ReadArea(0.20, 0.18, 0.60, 0.62, 1.5).Text
+    if MenuOpenTextMatch(text)
+        return true
+    text2 := ReadArea(0.24, 0.22, 0.52, 0.52, 2.0).Text
+    if MenuOpenTextMatch(text2)
+        return true
+    if Cfg.trace
+        LogLine("TRACE MenuOpen miss [" StrReplace(text, "`n", " | ") "] [" StrReplace(text2, "`n", " | ") "]")
+    return false
+}
+
+ElfTutelTextMatch(text) {
+    return RegExMatch(text, "i)e[l1]f\s*tut[eo]l|easy\s*quests|medium\s*quests|hard\s*quests|impossible\s*quests|your\s*upgrades") > 0
+}
+
+EnsureElfTutelClosed() {
+    r := GameRect()
+    scale := Min(3.0, Max(1.5, 1.5 * 1080 / r.h))
+    txt := ReadAreaSmooth(0.22, 0.20, 0.56, 0.50, scale).Text
+    if !ElfTutelTextMatch(txt)
+        return false
+    Note("Elf Tutel popup detected - closing it...")
+    FocusGame()
+    ; red X close button in top-right corner of Elf Tutel modal (measured from 638_wp_egg)
+    for pt in [[0.7205, 0.2926], [0.7180, 0.2950], [0.7230, 0.2900]] {
+        ClickAt(r.x + r.w * pt[1], r.y + r.h * pt[2])
+        Nap(150)
+        txt2 := ReadAreaSmooth(0.22, 0.20, 0.56, 0.50, scale).Text
+        if !ElfTutelTextMatch(txt2) {
+            LogLine("Elf Tutel popup closed.")
+            return true
+        }
+    }
+    LogLine("WARNING: Elf Tutel popup still detected after close clicks.")
+    return false
+}
+
+EggTextMatch(text) {
+    return RegExMatch(text, "i)\bP[il1t]t[yv]\b") > 0
+        || (RegExMatch(text, "i)\bOp[eo0]n\b") > 0 && RegExMatch(text, "i)\bA[uv]t[o0]\b") > 0)
+        || RegExMatch(text, "i)\bA[uv]t[o0][\s\-]*Op[eo0]n\b|\b[138]\s*x\s*Op[eo0]n\b|\bTr[il1]p[l1]e\s*Hatch|\bA[uv]t[o0]\s*Hatch|\bEgg\s*Chances?\b") > 0
+        || (RegExMatch(text, "i)\bA[uv]t[o0]\b") > 0 && RegExMatch(text, "i)\b(Event|Hatch)\b|\d+\s*[kKmMbB]\s*/\s*\d+") > 0)
+}
+
+EggVisible(logMiss := false) {
+    text := ReadArea(0.15, 0.02, 0.70, 0.90, 1.5).Text
+    if EggTextMatch(text)
+        return true
+    text2 := ReadAreaSmooth(0.18, 0.20, 0.64, 0.64, Min(3.0, Max(1.8, 1.8 * 1080 / GameRect().h))).Text
+    if EggTextMatch(text2)
+        return true
+    if (logMiss && Cfg.trace)
+        LogLine("TRACE EggVisible miss [" StrReplace(text, "`n", " | ") "] [" StrReplace(text2, "`n", " | ") "]")
+    return false
+}
+
+; ------------------------------------------------------------ route planning --
+
+BuildNetwork() {
+    n := {pts: [], edges: [], ids: Map(), names: Map(), houseNode: Map(), nodeToHouses: Map(), cache: Map()}
+    for name, p in Data.nodes {
+        n.pts.Push(p)
+        n.ids[name] := n.pts.Length
+        n.names[n.pts.Length] := name
+    }
+    for road in Data.roads {
+        names := StrSplit(road, " ")
+        Loop names.Length - 1
+            n.edges.Push([n.ids[names[A_Index]], n.ids[names[A_Index + 1]]])
+    }
+    ; connect every house to the nearest point on any road
+    for house, p in Data.houses {
+        id := Attach(n, p, "house_" house)
+        n.houseNode[house] := id
+        if !n.nodeToHouses.Has(id)
+            n.nodeToHouses[id] := []
+        n.nodeToHouses[id].Push(house)
+    }
+    n.spawn := n.ids["spawn"]
+    n.station := n.ids["station"]
+    n.egg := n.ids["egg"]
+    return n
+}
+
+NodeLabel(id) => Net.names.Has(id) ? Net.names[id] : ("pt_" id)
+
+Attach(n, p, label := "") {
+    best := 1.0e9, bi := 0, bx := 0, by := 0
+    for i, e in n.edges {
+        a := n.pts[e[1]], b := n.pts[e[2]]
+        dx := b[1] - a[1], dy := b[2] - a[2]
+        t := Max(0, Min(1, ((p[1] - a[1]) * dx + (p[2] - a[2]) * dy) / (dx * dx + dy * dy)))
+        qx := a[1] + t * dx, qy := a[2] + t * dy
+        d := Sqrt((p[1] - qx) ** 2 + (p[2] - qy) ** 2)
+        if (d < best)
+            best := d, bi := i, bx := qx, by := qy
+    }
+    a := n.edges[bi][1], b := n.edges[bi][2]
+    for end in [a, b]
+        if (Abs(n.pts[end][1] - bx) < 1 && Abs(n.pts[end][2] - by) < 1)
+            return end
+    n.pts.Push([bx, by])
+    id := n.pts.Length
+    if (label != "")
+        n.names[id] := label
+    n.edges[bi] := [a, id]
+    n.edges.Push([id, b])
+    return id
+}
+
+; Dijkstra from one node, cached
+Tree(src) {
+    if Net.cache.Has(src)
+        return Net.cache[src]
+    count := Net.pts.Length
+    adj := [], dist := [], prev := [], done := []
+    Loop count {
+        adj.Push([])
+        dist.Push(1.0e9)
+        prev.Push(0)
+        done.Push(false)
+    }
+    for e in Net.edges {
+        a := Net.pts[e[1]], b := Net.pts[e[2]]
+        d := Sqrt((a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+        adj[e[1]].Push([e[2], d])
+        adj[e[2]].Push([e[1], d])
+    }
+    dist[src] := 0
+    Loop count {
+        u := 0, low := 1.0e9
+        Loop count
+            if (!done[A_Index] && dist[A_Index] < low)
+                low := dist[A_Index], u := A_Index
+        if !u
+            break
+        done[u] := true
+        for link in adj[u]
+            if (dist[u] + link[2] < dist[link[1]]) {
+                dist[link[1]] := dist[u] + link[2]
+                prev[link[1]] := u
+            }
+    }
+    return Net.cache[src] := {dist: dist, prev: prev}
+}
+
+Dist(a, b) => Tree(a).dist[b]
+
+PathTo(src, dst) {
+    t := Tree(src)
+    path := [dst]
+    while (path[1] != src) {
+        if !t.prev[path[1]]
+            throw Error("No road between two points - check lib\data\MapData.ahk")
+        path.InsertAt(1, t.prev[path[1]])
+    }
+    return path
+}
+
+; time-cost in map pixels: walk, or teleport and walk from spawn
+Cost(a, b) => Min(Dist(a, b), Cfg.tpPx + Dist(Net.spawn, b))
+
+; Exact shortest visiting order (Held-Karp), accounting for periodic ResetEvery teleports
+PlanOrder(start, list) {
+    houses := []
+    for house in list
+        houses.Push(house)
+    count := houses.Length
+    if (count > 12)
+        throw Error("The list was misread (too many houses).")
+    best := Map(), from := Map()
+    full := (1 << count) - 1
+    Loop count {
+        i := A_Index
+        best[((1 << (i - 1)) * 100) + i] := Cost(start, Net.houseNode[houses[i]])
+    }
+    Loop full {
+        mask := A_Index
+        Loop count {
+            i := A_Index
+            key := mask * 100 + i
+            if !best.Has(key)
+                continue
+            Loop count {
+                j := A_Index
+                if (mask & (1 << (j - 1)))
+                    continue
+                next := (mask | (1 << (j - 1))) * 100 + j
+                leg := Cost(Net.houseNode[houses[i]], Net.houseNode[houses[j]])
+                c := best[key] + leg
+                if (!best.Has(next) || c < best[next])
+                    best[next] := c, from[next] := i
+            }
+        }
+    }
+    low := 1.0e9, last := 0
+    Loop count {
+        c := best[full * 100 + A_Index] + Cost(Net.houseNode[houses[A_Index]], Net.station)
+        if (c < low)
+            low := c, last := A_Index
+    }
+    order := [], mask := full
+    while last {
+        order.InsertAt(1, houses[last])
+        key := mask * 100 + last
+        mask &= ~(1 << (last - 1))
+        last := from.Has(key) ? from[key] : 0
+    }
+    return order
+}
+
+PopCount(x) {
+    c := 0
+    while x
+        x &= x - 1, c++
+    return c
+}
+
+JoinHouses(order) {
+    s := ""
+    for h in order
+        s .= (s = "" ? "#" : " > #") h
+    return s
+}
+
+; --------------------------------------------------------- tools / settings --
+
+PreviewPlan() {
+    list := ReadList()
+    if !list.Count {
+        Note("No delivery list found on screen.", 0)
+        return
+    }
+    Note("Read " list.Count " houses. Order from station: " JoinHouses(PlanOrder(Net.station, list)), 0)
+}
+
+TreePopupTextMatch(text) {
+    return RegExMatch(text, "i)\b(?:donate|contribute|decorate|ornament|add\s*gifts?|gifts?\s*left|rewards?\s*tier|tree\s*level|build\s*(?:the\s*)?christmas\s*tree)\b|tier\s*['\-]*\d+") > 0
+}
+
+TreePopupVisible() {
+    scale := Min(3, Max(1.5, 1.5 * 1080 / GameRect().h))
+    text := ReadArea(0.24, 0.22, 0.52, 0.50, scale).Text
+    return TreePopupTextMatch(text)
+}
+
+EnsureTreePopupClosed() {
+    if !TreePopupVisible()
+        return false
+    Note("Christmas Tree popup detected - closing it...")
+    FocusGame()
+    r := GameRect()
+    ; red X close button in top-right corner of the Christmas Tree modal (measured from 003_tp_blocked_1)
+    for pt in [[0.7552, 0.2757], [0.7520, 0.2780], [0.7580, 0.2730]] {
+        ClickAt(r.x + r.w * pt[1], r.y + r.h * pt[2])
+        Nap(150)
+        if !TreePopupVisible() {
+            LogLine("Christmas Tree popup closed.")
+            return true
+        }
+    }
+    LogLine("WARNING: Christmas Tree popup still detected after close clicks.")
+    return false
+}
+
+BackOffFromTree() {
+    EnsureTreePopupClosed()
+    Hold(["s"])
+    Nap(900)
+    Hold([])
+    Nap(150)
+    EnsureTreePopupClosed()
+    St.pos := 0
+}
+
+CheckTreeArrival(allowPopup := false, &dbg := "", baseL := 0, baseR := 0, &outL := 0, &outR := 0) {
+    dbg := "", outL := 0, outR := 0
+    if !EnsureGdip()
+        return ""
+    r := GameRect()
+    bx0 := Round(r.x + r.w * 0.22), by0 := Round(r.y + r.h * 0.52)
+    bw := Round(r.w * 0.56), bh := Round(r.h * 0.16)
+    hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return ""
+    leftYel := 0, rightYel := 0, road := 0
+    step := Max(1, Round(r.w / 200))
+    rect := Buffer(16, 0)
+    NumPut("int", 0, "int", 0, "int", bw, "int", bh, rect)
+    bmd := Buffer(32, 0)
+    locked := false
+    try {
+        if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd)
+            return ""
+        locked := true
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        ly0 := Round(bw * 0.107), ly1 := Round(bw * 0.375)
+        ry0 := Round(bw * 0.625), ry1 := Round(bw * 0.893)
+        rlEnd := Round(bw * 0.214), rrStart := Round(bw * 0.786)
+        yelEndY := Round(bh * 0.875), roadStartY := Round(bh * 0.375)
+        py := 0
+        while (py < bh) {
+            row := scan0 + py * stride
+            px := 0
+            while (px < bw) {
+                off := row + px * 4
+                bC := NumGet(off, 0, "uchar"), gC := NumGet(off, 1, "uchar"), rC := NumGet(off, 2, "uchar")
+                if (py <= yelEndY && rC >= 205 && gC >= 180 && bC <= 115 && (rC - bC) >= 110) {
+                    if (px >= ly0 && px <= ly1)
+                        leftYel += 1
+                    else if (px >= ry0 && px <= ry1)
+                        rightYel += 1
+                }
+                if (py >= roadStartY && (px <= rlEnd || px >= rrStart)) {
+                    if (rC >= 130 && rC <= 255 && gC >= 40 && gC <= 135 && bC >= 15 && bC <= 75 && rC >= gC + 60)
+                        road += 1
+                }
+                px += step
+            }
+            py += step
+        }
+    } finally {
+        if locked
+            DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    outL := leftYel, outR := rightYel
+    dL := Max(0, leftYel - baseL), dR := Max(0, rightYel - baseR)
+    dbg := Format("L={}({}) R={}({}) dL={} dR={} road={}", leftYel, baseL, rightYel, baseR, dL, dR, road)
+    if ((dL >= 35 && dR >= 35) || (dL >= 120 && dR >= 25) || (dR >= 120 && dL >= 25))
+        return "ring"
+    if (allowPopup && road < 140 && TreePopupVisible())
+        return "popup"
+    return ""
+}
+
+MedianInt(arr) {
+    n := arr.Length
+    if (n = 0)
+        return 0
+    s := arr.Clone()
+    Loop n - 1 {
+        i := A_Index + 1
+        key := s[i]
+        j := i - 1
+        while (j >= 1 && s[j] > key) {
+            s[j + 1] := s[j]
+            j -= 1
+        }
+        s[j + 1] := key
+    }
+    return s[(n + 1) // 2]
+}
+
+AutoCalibrateSpeed(force := false) {
+    origSpeed := Cfg.speed
+    maxAttempts := 3
+    Loop maxAttempts {
+        attempt := A_Index
+        if (attempt > 1) {
+            EnsureTreePopupClosed()
+            Teleport()
+        } else if (force || !St.pos || St.pos != Net.spawn) {
+            EnsureTreePopupClosed()
+            Teleport()
+        }
+        if (!St.axeEquipped)
+            EquipAxe()
+        Note("Auto-calibrating walk speed (walking to Christmas Tree ring)...", 0)
+        t0 := ActiveMs()
+        lastPopupChk := 0
+        ringHits := 0
+        tFirst := 0
+        baseL := 0, baseR := 0, baseDone := false
+        baseLSamples := [], baseRSamples := []
+        lastDbg := ""
+        popupChecks := 0
+        hit := ""
+        Hold(["w"])
+        try {
+            Loop {
+                Nap(15)
+                elapsed := ActiveMs() - t0
+                if (elapsed > 12000)
+                    break
+                if (elapsed < 1200) {
+                    ; sample held yellow accessories early on the road; median + cap avoids spike poisoning
+                    if (elapsed >= 200 && elapsed <= 550) {
+                        CheckTreeArrival(false, &lastDbg, 0, 0, &rawL, &rawR)
+                        baseLSamples.Push(rawL)
+                        baseRSamples.Push(rawR)
+                    }
+                    continue
+                }
+                if !baseDone {
+                    baseL := Min(60, MedianInt(baseLSamples))
+                    baseR := Min(60, MedianInt(baseRSamples))
+                    baseDone := true
+                }
+                ; wait until 4.5s before OCR popup checks so OCR latency never stalls the ring timer on normal speeds
+                allowPopup := (elapsed >= 4500 && elapsed - lastPopupChk >= 650)
+                if allowPopup {
+                    lastPopupChk := elapsed
+                    popupChecks += 1
+                }
+                chk := CheckTreeArrival(allowPopup, &lastDbg, baseL, baseR, &curL, &curR)
+                if (chk = "ring") {
+                    if (ringHits = 0)
+                        tFirst := elapsed
+                    ringHits += 1
+                    ; always require 2 consecutive hits so a single flashy frame cannot end calibration early
+                    if (ringHits >= 2) {
+                        hit := "ring"
+                        break
+                    }
+                } else if (chk = "popup") {
+                    hit := "popup"
+                    break
+                } else {
+                    ringHits := 0
+                    tFirst := 0
+                }
+            }
+        } finally {
+            Hold([])
+        }
+        secs := (ActiveMs() - t0) / 1000
+        CaptureFrame("autocal_" (hit != "" ? hit : "timeout"))
+        FlushFrames()
+        if (hit = "") {
+            St.pos := 0
+            LogLine(Format("TRACE AutoCalibrate timeout after {:.2f}s - kept Speed={:.1f} ({}, popups={})", secs, origSpeed, lastDbg, popupChecks))
+            Note(Format("Auto-calibration timed out; kept Speed={:.1f}", origSpeed), 6000)
+            return false
+        }
+        ; give Roblox a moment after stopping so a late coast onto the tree ring reveals its GUI
+        Nap(300)
+        treeGui := (hit = "popup") || TreePopupVisible()
+        if treeGui {
+            LogLine(Format("TRACE AutoCalibrate triggered tree GUI (attempt={}/{}, secs={:.2f}, via={}, tFirst={}ms, {}, popups={}) - backing away and retrying", attempt, maxAttempts, secs, hit, tFirst, lastDbg, popupChecks))
+            Note(Format("Tree GUI triggered during calibration ({}/{}) - walking back to retry...", attempt, maxAttempts), 3000)
+            BackOffFromTree()
+            if (attempt < maxAttempts)
+                continue
+            LogLine(Format("TRACE AutoCalibrate aborted after {} tree-GUI attempts - kept Speed={:.1f}", maxAttempts, origSpeed))
+            Note(Format("Auto-calibration kept triggering the tree GUI; kept Speed={:.1f}", origSpeed), 6000)
+            return false
+        }
+        measureSecs := (hit = "ring" && tFirst > 0) ? (tFirst / 1000) : secs
+        speed := Round(145.5 / measureSecs, 1)   ; calibrated to match pre-autocal Speed=47.0 at the outer ring trigger line
+        if (speed < 15 || speed > 90) {
+            St.pos := 0
+            LogLine(Format("TRACE AutoCalibrate rejected speed={:.1f} (meas={:.2f}s, stop={:.2f}s, hit={}, tFirst={}ms, {}, popups={})", speed, measureSecs, secs, hit, tFirst, lastDbg, popupChecks))
+            Note(Format("Auto-calibration speed {:.1f} looked wrong; kept Speed={:.1f}", speed, origSpeed), 6000)
+            return false
+        }
+        Cfg.speed := speed
+        Cfg.tpPx := Cfg.tpSeconds * speed
+        Cfg.calibrated := 1
+        IniWrite speed, IniPath(), "walk", "Speed"
+        IniWrite 1, IniPath(), "walk", "Calibrated"
+        LogLine(Format("Auto-calibrated Speed={:.1f} (meas={:.2f}s, stop={:.2f}s, via={}, tFirst={}ms, {}, popups={})", speed, measureSecs, secs, hit, tFirst, lastDbg, popupChecks))
+        Note(Format("Auto-calibrated Speed={:.1f} ({:.2f}s via {})", speed, measureSecs, hit), 5000)
+        St.pos := 0
+        Teleport()
+        return true
+    }
+    return false
+}
+
+CalibrateSpeed() {
+    calKey := BaseKeyName(Cfg.keyCalibrate)
+    calLbl := FormatKeyLabel(Cfg.keyCalibrate)
+    Teleport()
+    Note("Release " calLbl ", then press " calLbl " again to START walking.", 0)
+    KeyWait calKey
+    KeyWait calKey, "D"
+    KeyWait calKey
+    Note("Walking. Press " calLbl " the moment you step onto the big tree's platform.", 0)
+    t0 := NowMs()
+    Hold(["w"])
+    while !GetKeyState(calKey, "P") {
+        Nap(5)
+        if (NowMs() - t0 > 15000)
+            throw Error("Calibration timed out.")
+    }
+    secs := (NowMs() - t0) / 1000
+    Hold([])
+    speed := Round(150 / secs, 1)     ; spawn to platform edge (~150 map px)
+    if (speed < 15 || speed > 90)
+        throw Error("Measured speed " speed " looks wrong, so nothing was saved.")
+    Cfg.speed := speed
+    Cfg.tpPx := Cfg.tpSeconds * speed
+    Cfg.calibrated := 1
+    IniWrite speed, IniPath(), "walk", "Speed"
+    IniWrite 1, IniPath(), "walk", "Calibrated"
+    Note("Saved Speed=" speed, 0)
+}
+
+SaveTeleportButton() {
+    if !WinActive(Cfg.window) {
+        Note("Click into Roblox, hover the Teleport button, then press " FormatKeyLabel(Cfg.keySaveTp) ".")
+        return
+    }
+    CoordMode "Mouse", "Screen"
+    MouseGetPos &mx, &my
+    WinGetClientPos &x, &y, &w, &h, Cfg.window
+    Cfg.tpX := Round((mx - x) / w, 4), Cfg.tpY := Round((my - y) / h, 4)
+    IniWrite Cfg.tpX, IniPath(), "teleport", "ButtonX"
+    IniWrite Cfg.tpY, IniPath(), "teleport", "ButtonY"
+    Note("Teleport button saved: " Cfg.tpX ", " Cfg.tpY)
+}
+
+IniPath() => A_ScriptDir "\lib\config\settings.ini"
+LogPath() => A_ScriptDir "\lib\logs\delivery_log.txt"
+DebugFramesDir() => A_ScriptDir "\lib\logs\debug_frames"
+
+EnsureDir(dir) {
+    if !DirExist(dir)
+        DirCreate dir
+}
+
+LoadSettings() {
+    defaults := [
+        ["game", "window", "Window", "ahk_exe RobloxPlayerBeta.exe"],
+        ["walk", "speed", "Speed", 38],
+        ["walk", "stationWalk", "StationWalk", "w:7900,a:2600,wa:350"],
+        ["walk", "eggWalk", "EggWalk", "w:6500,a:2000,w:600"],
+        ["walk", "leaveKey", "LeaveKey", "s"],
+        ["walk", "leaveMs", "LeaveMs", 1800],
+        ["walk", "stopShort", "StopShort", 4],
+        ["walk", "resetEvery", "ResetEvery", 2],
+        ["walk", "autoCalibrate", "AutoCalibrate", 1],
+        ["walk", "calibrated", "Calibrated", 0],
+        ["camera", "turnKey", "TurnKey", "Right"],
+        ["camera", "turnMs", "TurnMs", 770],
+        ["camera", "zoomNotches", "ZoomNotches", 6],
+        ["teleport", "tpX", "ButtonX", 0.6020],
+        ["teleport", "tpY", "ButtonY", 0.4679],
+        ["teleport", "loadMs", "LoadMs", 3000],
+        ["teleport", "tpSeconds", "TpSeconds", 14],
+        ["debug", "trace", "Trace", 1],
+        ["debug", "traceOcrFail", "TraceOcrFail", 1],
+        ["reconnect", "rejoinOn276", "RejoinOn276", 0],
+        ["keybinds", "keyStart", "StartKey", "F1"],
+        ["keybinds", "keyStop", "StopKey", "F2"],
+        ["keybinds", "keyClose", "CloseKey", "F3"],
+        ["keybinds", "keyCalibrate", "CalibrateKey", "F4"],
+        ["keybinds", "keyReload", "ReloadKey", "F5"],
+        ["keybinds", "keySaveTp", "SaveTpKey", "F6"],
+        ["keybinds", "keyPause", "PauseKey", "F8"],
+        ["keybinds", "keyAxe", "AxeKey", "1"]
+        ]
+    c := {}
+    EnsureDir(A_ScriptDir "\lib\config")
+    path := IniPath()
+    for d in defaults {
+        value := IniRead(path, d[1], d[3], "?")
+        if (value = "?") {
+            value := d[4]
+            IniWrite value, path, d[1], d[3]
+        }
+        c.%d[2]% := IsNumber(value) ? Number(value) : value
+    }
+    legacyVip := IniRead(path, "reconnect", "VipLink", "`n")
+    if (legacyVip != "`n") {
+        legacyVip := Trim(legacyVip)
+        try {
+            if (legacyVip != "" && !SecureVip.HasSaved())
+                SecureVip.Save(legacyVip)
+            IniDelete path, "reconnect", "VipLink"
+        }
+    }
+    c.tpPx := c.tpSeconds * c.speed
+    return c
+}
+
+Note(msg, ms := 4000) {
+    ToolTip msg, 10, 10
+    LogLine(msg)
+    static clear := () => ToolTip()
+    SetTimer clear, 0
+    if ms
+        SetTimer clear, -ms
+}
+
+ResetCalibration() {
+    if St.busy {
+        Note("Stop the run (" FormatKeyLabel(Cfg.keyStop) ") before resetting calibration.")
+        return
+    }
+    Cfg.calibrated := 0
+    IniWrite 0, IniPath(), "walk", "Calibrated"
+    Note("Calibration reset. Next " FormatKeyLabel(Cfg.keyStart) " run will auto-calibrate.")
+}
+
+; --------------------------------------------- disconnect OCR & VIP rejoin --
+
+SignInScreenVisible() {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return false
+    try {
+        WinGetClientPos &x, &y, &w, &h, hwnd
+        text := OCR.FromRect(x, y, w, h, {scale: 2}).Text
+    } catch {
+        return false
+    }
+    return RegExMatch(text, "i)create\s*account") && RegExMatch(text, "i)sign\s*in|log\s*in")
+}
+
+ResolveRobloxRedirect(url) {
+    cur := url
+    Loop 3 {
+        try {
+            req := ComObject("WinHttp.WinHttpRequest.5.1")
+            req.Option[6] := false ; do not follow redirects automatically
+            req.SetTimeouts(3000, 3000, 5000, 5000)
+            req.Open("GET", cur, false)
+            req.Send()
+            status := req.Status
+            if (status >= 300 && status < 400) {
+                loc := Trim(req.GetResponseHeader("Location"))
+                if (loc = "")
+                    break
+                cur := loc
+                if RegExMatch(cur, "i)^roblox(-player)?://")
+                    return cur
+                if (SubStr(cur, 1, 1) = "/")
+                    cur := "https://www.roblox.com" cur
+                continue
+            }
+            break
+        } catch {
+            break
+        }
+    }
+    return cur
+}
+
+ParseVipLaunchUrl(raw, allowHttp := true) {
+    s := Trim(String(raw))
+    if (s = "")
+        return ""
+    if RegExMatch(s, "i)^roblox(-player)?://")
+        return s
+    ; Direct private server game link -> roblox://experiences/start (GUILess, no browser)
+    if RegExMatch(s, "i)^https?://(?:www\.|web\.)?roblox\.com/games/(\d+).*?[?&](?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)", &m)
+        return "roblox://experiences/start?placeId=" m[1] "&linkCode=" m[2]
+    ; Modern Roblox share link -> roblox://navigation/share_links (GUILess, no browser)
+    if RegExMatch(s, "i)^https?://(?:www\.|web\.)?roblox\.com/share(?:-links)?\?", &_) {
+        if RegExMatch(s, "i)[?&]code=([A-Za-z0-9_-]+)", &cm) {
+            linkType := "Server"
+            if RegExMatch(s, "i)[?&]type=([A-Za-z]+)", &tm)
+                linkType := tm[1]
+            return "roblox://navigation/share_links?code=" cm[1] "&type=" linkType
+        }
+    }
+    ; Short link (ro.blox.com) -> resolve redirects headlessly (no browser)
+    if (allowHttp && RegExMatch(s, "i)^https?://ro\.blox\.com/\S+")) {
+        resolved := ResolveRobloxRedirect(s)
+        if (resolved != "" && resolved != s)
+            return ParseVipLaunchUrl(resolved, false)
+    }
+    return ""
+}
+
+MaskVipUri(uri) {
+    return RegExReplace(uri, "i)(code=)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+", "$1$2...")
+}
+
+LaunchVipLink(raw) {
+    url := ParseVipLaunchUrl(raw)
+    if (url = "") {
+        LogLine("ERROR: VIP link could not be converted to a direct roblox:// URI (no browser launched).")
+        return false
+    }
+    if SecureAccount.HasSaved()
+        return SecureAccount.Join(url)
+    try {
+        LogLine("Launching GUILess URI: " MaskVipUri(url))
+        Run url
+        return true
+    } catch Error as e {
+        LogLine("ERROR: Failed to launch direct Roblox URI: " e.Message)
+        return false
+    }
+}
+
+TestVipLink() {
+    raw := SecureVip.Load()
+    if (raw = "") {
+        LogLine("ERROR: No VIP link set. Click Set VIP link first.")
+        return false
+    }
+    url := ParseVipLaunchUrl(raw)
+    if (url = "") {
+        LogLine("ERROR: Invalid VIP link. Use a roblox.com VIP/share link, ro.blox.com link, or roblox:// URI (GUILess, no browser).")
+        return false
+    }
+    LogLine("Testing VIP link (GUILess)...")
+    if LaunchVipLink(raw) {
+        LogLine("VIP link launched directly into Roblox.")
+        return true
+    }
+    return false
+}
+
+DetectDisconnect() {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return 0
+    try {
+        if (WinGetMinMax(hwnd) = -1)
+            return 0
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+    } catch {
+        return 0
+    }
+    if (cw < 200 || ch < 150)
+        return 0
+    ; Skip if another window (e.g. GUI/browser/Discord) is covering Roblox's center
+    pt := ((cx + cw // 2) & 0xFFFFFFFF) | ((cy + ch // 2) << 32)
+    hitHwnd := DllCall("user32\WindowFromPoint", "int64", pt, "ptr")
+    rootHwnd := hitHwnd ? DllCall("user32\GetAncestor", "ptr", hitHwnd, "uint", 2, "ptr") : 0
+    if (rootHwnd != hwnd)
+        return 0
+    ; Fast neutral-charcoal modal check on centered Roblox dialog (RGB ~58,59,61)
+    if !EnsureGdip()
+        return 0
+    rx0 := Round(cx + cw * 0.245), ry0 := Round(cy + ch * 0.285)
+    rw := Round(cw * 0.51), rh := Round(ch * 0.42)
+    hbm := OCR.CreateHBitmap(rx0, ry0, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    hits := 0
+    try {
+        samples := [[0.07, 0.13], [0.93, 0.13], [0.07, 0.39], [0.93, 0.39], [0.07, 0.65], [0.93, 0.65], [0.50, 0.96]]
+        for sp in samples {
+            px := Min(rw - 1, Max(0, Round(rw * sp[1])))
+            py := Min(rh - 1, Max(0, Round(rh * sp[2])))
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", px, "int", py, "uint*", &argb) = 0) {
+                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                if (r >= 44 && r <= 76 && g >= 44 && g <= 76 && b >= 46 && b <= 80 && Abs(r - g) <= 10 && Abs(g - b) <= 10)
+                    hits += 1
+            }
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    if (hits < 5)
+        return 0
+    ; Run OCR on modal header + body
+    try {
+        res := OCR.FromRect(rx0, ry0, rw, Round(ch * 0.34), {scale: 2})
+        txt := res.Text
+    } catch {
+        return 0
+    }
+    if !RegExMatch(txt, "i)disconnected|error\s*code|same\s*account\s*launched|lost\s*connection|kicked\s*from|server\s*shut|idle\s*for\s*20|reconnect\s*if\s*you\s*prefer|failed\s*to\s*connect|connection\s*lost")
+        return 0
+    code := ""
+    if RegExMatch(txt, "i)error\s*code[:\s]*(-?[0-9IlOoZz]+)", &m) {
+        c := StrUpper(m[1])
+        c := StrReplace(c, "I", "1")
+        c := StrReplace(c, "L", "1")
+        c := StrReplace(c, "O", "0")
+        c := StrReplace(c, "Z", "2")
+        if RegExMatch(c, "^-?\d+$")
+            code := c
+    }
+    return {disconnected: true, code: code, raw: txt}
+}
+
+WaitStopSleep(ms) {
+    tEnd := NowMs() + ms
+    while (NowMs() < tEnd) {
+        if St.stop
+            throw StopRun("stop")
+        Sleep 50
+    }
+}
+
+MaybeCheckDisconnect() {
+    St.lastDiscCheck := NowMs()
+    disc := DetectDisconnect()
+    if disc
+        HandleDisconnect(disc)
+}
+
+HandleDisconnect(disc) {
+    if St.handlingDisconnect
+        return "busy"
+    St.handlingDisconnect := true
+    try {
+        codeLabel := disc.code != "" ? disc.code : "unknown"
+        LogLine("ERROR: Disconnected detected (Error Code: " codeLabel ").")
+        Webhook.Event("Disconnect", "Disconnected (error code " codeLabel ")", "Roblox lost its connection.", 0xFAA61A, true, 20)
+        ReleaseAll()
+        if (disc.code = "276" && !Cfg.rejoinOn276) {
+            ; same as pressing the Stop key: ends the run, the macro app stays open
+            St.stop := true
+            St.paused := false
+            LogLine("Error 276 detected (Rejoin on 276 is OFF) - stopping the run. Roblox was left open.")
+            Webhook.Event("RejoinFail", "Stopped: error 276", "Rejoin on 276 is off, so the run was stopped and Roblox was left open.", 0xED4245, true, 0, true)
+            Note("Stopped (error 276, rejoin is off).", 0)
+            return "stopped"
+        }
+        vip := SecureVip.Load()
+        if (vip = "" || ParseVipLaunchUrl(vip) = "") {
+            St.paused := true
+            UpdateGuiStatus("paused")
+            LogLine(vip = "" ? "No VIP link set - pausing without closing Roblox." : "Invalid VIP link - pausing without closing Roblox.")
+            Webhook.Event("RejoinFail", "Paused: no usable VIP link", "Error code " codeLabel ". Set a valid VIP link so the macro can rejoin.", 0xED4245, true, 0, true)
+            return "paused"
+        }
+        ; Close Roblox via Alt+F4 (never click Leave)
+        hwnd := WinExist(Cfg.window)
+        if hwnd {
+            Loop 2 {
+                try {
+                    WinActivate hwnd
+                    WinWaitActive hwnd, , 2
+                }
+                SendEvent "!{F4}"
+                tClose := NowMs() + 4000
+                while (NowMs() < tClose) {
+                    if St.stop
+                        throw StopRun("stop")
+                    if !WinExist(Cfg.window)
+                        break
+                    Sleep 100
+                }
+                if !WinExist(Cfg.window)
+                    break
+            }
+            if WinExist(Cfg.window) {
+                try WinClose Cfg.window
+                WaitStopSleep(1500)
+            }
+        }
+        LogLine("Closed Roblox via Alt+F4. Rejoining VIP server...")
+        WaitStopSleep(2000)
+        if !LaunchVipLink(vip) {
+            St.paused := true
+            UpdateGuiStatus("paused")
+            LogLine("ERROR: Could not launch VIP link - pausing.")
+            Webhook.Event("RejoinFail", "Paused: could not launch the VIP link", "Error code " codeLabel ".", 0xED4245, true, 0, true)
+            return "paused"
+        }
+        ; Wait for Roblox window to reappear (up to 60s)
+        tWait := NowMs() + 60000
+        while (NowMs() < tWait) {
+            if St.stop
+                throw StopRun("stop")
+            if WinExist(Cfg.window)
+                break
+            Sleep 250
+        }
+        if !WinExist(Cfg.window) {
+            St.paused := true
+            UpdateGuiStatus("paused")
+            LogLine("ERROR: VIP rejoin timed out (Roblox window did not open) - pausing.")
+            Webhook.Event("RejoinFail", "Paused: Roblox did not open", "The VIP rejoin timed out after 60 seconds.", 0xED4245, true, 0, true)
+            return "paused"
+        }
+        WaitStopSleep(3500)
+        try ForceWindowSize(800, 600)
+        WaitStopSleep(8500)
+        St.lastDiscCheck := NowMs()
+        if SignInScreenVisible() {
+            St.paused := true
+            UpdateGuiStatus("paused")
+            LogLine("ERROR: Roblox opened on the sign-in screen - pausing. Set your account in the app window.")
+            Webhook.Event("RejoinFail", "Paused: Roblox opened on the sign-in screen", "Set the account in the app window so the rejoin can log in.", 0xED4245, true, 0, true)
+            return "paused"
+        }
+        if (again := DetectDisconnect()) {
+            LogLine("ERROR: Still disconnected after VIP rejoin (Error Code: " (again.code != "" ? again.code : "unknown") ") - pausing.")
+            Webhook.Event("RejoinFail", "Paused: still disconnected after rejoining", "Error code " (again.code != "" ? again.code : "unknown") ".", 0xED4245, true, 0, true)
+            St.paused := true
+            UpdateGuiStatus("paused")
+            return "paused"
+        }
+        LogLine("Rejoined VIP server! Restarting delivery cycle.")
+        Webhook.Event("Rejoin", "Rejoined the VIP server", "Recovered from error code " codeLabel ". Restarting the delivery cycle.", 0x3BA55D, true, 20)
+        St.pos := 0
+        St.zoomed := false
+        St.axeEquipped := false    ; a fresh join has nothing equipped
+        St.handlingDisconnect := false
+        throw ReconnectedRun("reconnected")
+    } finally {
+        St.handlingDisconnect := false
+    }
+}
+
+ResetLog() {
+    try {
+        EnsureDir(A_ScriptDir "\lib\logs")
+        f := FileOpen(LogPath(), "w")
+        if f
+            f.Close()
+    }
+    GuiClearLog()
+}
+
+LogLine(msg) {
+    ts := FormatTime(, "HH:mm:ss")
+    line := ts "  " msg "`n"
+    EnsureDir(A_ScriptDir "\lib\logs")
+    path := LogPath()
+    Loop 4 {
+        try {
+            FileAppend line, path
+            break
+        } catch {
+            Sleep 10
+        }
+    }
+    GuiAppendLog(ts, msg)
+}
+
+CaptureFrame(label) {
+    if !Cfg.trace
+        return
+    try {
+        r := GameRect()
+        if (r.w < 40 || r.h < 40)
+            return
+        hbm := OCR.CreateHBitmap(r.x, r.y, r.w, r.h, 0, 0.6)
+        St.frames.Push({label: label, hbm: hbm, ms: Round(NowMs() - St.runT0)})
+    }
+}
+
+FlushFrames() {
+    if !St.frames.Length
+        return
+    dir := DebugFramesDir()
+    if !St.dirReset {
+        DirCreate dir
+        try FileDelete dir "\*.png"
+        St.dirReset := true
+    }
+    for f in St.frames {
+        St.frameSeq += 1
+        safe := RegExReplace(f.label, "[^A-Za-z0-9_-]", "_")
+        path := Format("{1}\{2:03d}_{3}_{4}ms.png", dir, St.frameSeq, safe, f.ms)
+        SaveHBitmapPng(f.hbm, path)
+    }
+    St.frames := []
+}
+
+FormatHouseList(list) {
+    if !(list is Map) || !list.Count
+        return "(none)"
+    out := ""
+    for k, v in list
+        out .= (out != "" ? ", " : "") "#" k (v > 1 ? " (x" v ")" : "")
+    return out
+}
+
+PruneFailedOcrDirs(maxAgeHours := 8) {
+    base := DebugFramesDir()
+    if !DirExist(base)
+        return
+    maxAgeSecs := maxAgeHours * 3600
+    Loop Files, base "\failed_ocr_*", "D" {
+        try {
+            if RegExMatch(A_LoopFileName, "^failed_ocr_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})", &m)
+                ts := m[1] m[2] m[3] m[4] m[5] m[6]
+            else
+                ts := A_LoopFileTimeModified
+            if (DateDiff(A_Now, ts, "Seconds") >= maxAgeSecs)
+                DirDelete A_LoopFileFullPath, true
+        }
+    }
+}
+
+SaveFailedOcr(reason, thoughtHouses := "", rawTrace := "") {
+    if !Cfg.traceOcrFail
+        return
+    PruneFailedOcrDirs()
+    try {
+        r := GameRect()
+        if (r.w < 40 || r.h < 40)
+            return
+        stamp := FormatTime(, "yyyy-MM-dd_HH-mm-ss")
+        base := DebugFramesDir()
+        EnsureDir(base)
+        dir := base "\failed_ocr_" stamp
+        while DirExist(dir) {
+            St.ocrFailSeq += 1
+            dir := base "\failed_ocr_" stamp "_" St.ocrFailSeq
+        }
+        DirCreate dir
+        hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.195), Round(r.w * 0.145), Round(r.h * 0.185), 0, 1)
+        SaveHBitmapPng(hbm, dir "\delivery_list.png")
+        logText := "Time: " FormatTime(, "yyyy-MM-dd HH:mm:ss") "`r`n"
+        logText .= "Reason: " reason "`r`n"
+        logText .= "OCR thought: " (thoughtHouses != "" ? thoughtHouses : "(none)") "`r`n"
+        logText .= "Last list read: " (St.lastListHouses != "" ? St.lastListHouses : "(none)") "`r`n"
+        if (rawTrace != "")
+            logText .= "Raw OCR:" rawTrace "`r`n"
+        f := FileOpen(dir "\ocr_info.txt", "w", "UTF-8-RAW")
+        if f {
+            f.Write(logText)
+            f.Close()
+        }
+    }
+}
+
+EnsureGdip() {
+    static token := 0
+    if !token {
+        DllCall("LoadLibrary", "str", "gdiplus", "ptr")
+        si := Buffer(24, 0)
+        NumPut("uint", 1, si, 0)
+        if DllCall("gdiplus\GdiplusStartup", "ptr*", &token, "ptr", si, "ptr", 0)
+            token := 0
+    }
+    return token != 0
+}
+
+SaveHBitmapPng(hbm, path) {
+    static clsid := 0
+    if !EnsureGdip()
+        return false
+    if !clsid {
+        clsid := Buffer(16, 0)
+        DllCall("ole32\CLSIDFromString", "wstr", "{557CF406-1A04-11D3-9A73-0000F81EF32E}", "ptr", clsid)
+    }
+    pBitmap := 0
+    if DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBitmap) || !pBitmap
+        return false
+    try {
+        return DllCall("gdiplus\GdipSaveImageToFile", "ptr", pBitmap, "wstr", path, "ptr", clsid, "ptr", 0) = 0
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBitmap)
+    }
+}
