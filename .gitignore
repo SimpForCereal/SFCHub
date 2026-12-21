@@ -1,5 +1,8 @@
-# Runtime log file (auto-recreated on startup by LogLine / ResetLog)
+# Runtime log files (auto-recreated on startup)
 /lib/logs/delivery_log.txt
+/lib/logs/session_guard_log.txt
+/lib/logs/bakery_log.txt
+/lib/logs/stockings_log.txt
 
 # Local debug screenshots & failed OCR captures (auto-recreated when enabled)
 /lib/logs/debug_frames/

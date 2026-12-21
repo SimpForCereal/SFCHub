@@ -7,7 +7,7 @@ OnExit((*) => Webhook.Purge())
 
 class Webhook {
     static Path => SecureAccount.Dir "\webhook.dat"
-    static Shots => EnvGet("TEMP") "\PresentDelivery\shots"
+    static Shots => EnvGet("TEMP") "\PresentDelivery\shots\" ProcessExist()
     static queue := []
     static last := Map()
     static lastStart := 0
@@ -76,9 +76,28 @@ class Webhook {
 
     ; writes the editable options into settings.ini the first time
     static Defaults() {
-        for k, v in Map("Disconnect", "1", "Rejoin", "1", "RejoinFail", "1", "Empty", "1", "Hatch", "1", "Error", "1", "Axe", "1", "Focus", "1", "Warn", "1", "Started", "0", "PingId", "", "HatchOk", "1", "HatchWords", "Secret|Supreme|Ultimate", "HatchScanSecs", "2", "HatchFuzzy", "1", "HatchDebug", "0") {
+        defaults := Map(
+            "Disconnect", "1", "Rejoin", "1", "RejoinFail", "1", "Empty", "1", "Hatch", "1", "Error", "1", "Axe", "1", "Focus", "1", "Warn", "1", "Started", "0",
+            "PingId", "", "HatchOk", "1", "HatchWords", "Secret|Supreme|Ultimate", "HatchScanSecs", "2", "HatchFuzzy", "1", "HatchDebug", "0",
+            "BakeryStart", "1", "BakeryStop", "1", "BakeryRecord", "1", "BakeryDevReady", "1", "BakeryVipReady", "1", "BakeryVipSkip", "1",
+            "BakeryApproach", "1", "BakerySale", "1", "BakerySaleFail", "1", "BakeryTimeout", "1", "BakerySafety", "1", "BakeryOcrNote", "0", "BakeryRetry", "1",
+            "StockingsStart", "1", "StockingsStop", "1", "StockingsArrowFix", "1", "StockingsOpened", "1", "StockingsDone", "1", "StockingsRefused", "1", "StockingsNoStart", "1",
+            "GuardSweep", "1", "GuardAutoBind", "1"
+        )
+        for k, v in defaults {
             if (IniRead(IniPath(), "webhook", k, "`n") = "`n")
                 IniWrite v, IniPath(), "webhook", k
+        }
+    }
+
+    ; Flushes any queued webhook alerts synchronously (used right before script exit).
+    static Flush(maxMs := 2500) {
+        if !this.queue.Length
+            return
+        deadline := A_TickCount + maxMs
+        while (this.queue.Length && A_TickCount < deadline) {
+            this.Pump()
+            Sleep 50
         }
     }
 

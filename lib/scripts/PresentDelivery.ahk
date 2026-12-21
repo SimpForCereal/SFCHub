@@ -1,7 +1,7 @@
 ; ============================================================================
 ;  Present Delivery Macro Module (loaded by App.ahk)
 ;  Keybinds & settings live in lib\config\settings.ini (editable in GUI).
-;  VIP link, Roblox account, and Discord webhook are stored DPAPI-encrypted outside the macro folder.
+;  Auto-reconnect & 10m keep-alive live in lib\scripts\SessionGuard.ahk.
 ;  Defaults: F1 start | F2 stop | F3 close | F4 reset cal (Ctrl+F4 auto-cal)
 ;            F5 reload | F6 save TP | F8 pause | 1 axe slot
 ; ============================================================================
@@ -12,7 +12,7 @@ PD_Init() {
     Cfg := LoadSettings()
     Data := BuildMapData()
     Net := BuildNetwork()
-    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, handlingDisconnect: false, houseFails: Map()}
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map()}
     PruneFailedOcrDirs()
     SetTimer PruneFailedOcrDirs, 900000
 }
@@ -27,6 +27,7 @@ StopRunAction() {
 ForceCloseAction(src := "") {
     St.stop := true
     St.paused := false
+    SaveUiState()
     ReleaseAll()
     LogLine("Force closing script" (src != "" ? " (" src ")." : "."))
     ToolTip()
@@ -34,6 +35,7 @@ ForceCloseAction(src := "") {
 }
 
 ReloadScriptAction() {
+    SaveUiState()
     ReleaseAll()
     Reload()
 }
@@ -62,6 +64,9 @@ Guarded(action) {
     St.stop := false
     St.paused := false
     St.pausedMs := 0
+    St.lastSignalSeq := ReadGuardSignalSeq()
+    ScriptRunner.WaitForGuard(30000, () => St.stop)
+    ScriptRunner.SetScriptBusy("present_delivery", true, 0)
     St.turnKeyHeld := ""
     St.consecFails := 0
     St.runT0 := NowMs()
@@ -80,11 +85,7 @@ Guarded(action) {
     } catch ReconnectedRun {
         Note("Reconnected to VIP server.")
     } catch Error as err {
-        if (!St.handlingDisconnect && (disc := DetectDisconnect())) {
-            res := HandleDisconnect(disc)
-            if (res = "paused" || res = "stopped")
-                return
-        }
+        CheckSessionGuardSignal()
         hadError := true
         Note("STOPPED: " err.Message, 0)
         Webhook.Event("Error", "Macro stopped by an error", err.Message, 0xED4245, true, 0, true)
@@ -94,6 +95,7 @@ Guarded(action) {
         St.turnKeyHeld := ""
         ReleaseAll()
         FlushFrames()
+        ScriptRunner.ClearScriptState("present_delivery")
         St.busy := false
         UpdateGuiStatus(hadError ? "error" : "ready")
     }
@@ -144,14 +146,16 @@ HourlyRun() {
                     reconnected := true
                     break
                 } catch Error as err {
-                    if (!St.handlingDisconnect && (disc := DetectDisconnect())) {
-                        HandleDisconnect(disc)
-                        if St.stop
-                            throw StopRun("stop")
-                        if St.paused {
-                            CheckPaused()
-                            continue
-                        }
+                    try CheckSessionGuardSignal()
+                    catch StopRun {
+                        throw StopRun()
+                    } catch ReconnectedRun {
+                        reconnected := true
+                        break
+                    }
+                    if St.paused {
+                        CheckPaused()
+                        continue
                     }
                     Note("Run error (try " A_Index "/4): " err.Message, 0)
                     Webhook.Event("Error", "Run error (try " A_Index "/4)", err.Message, 0xED4245, true, 90)
@@ -379,6 +383,17 @@ SecondsUntilNextHour(doneHour) {
 
 WaitForNextHour(doneHour, atEgg := true, summary := "") {
     rem := SecondsUntilNextHour(doneHour)
+    nextHourUtc := ScriptRunner.NowUtc() + rem
+    ScriptRunner.SetScriptBusy("present_delivery", false, nextHourUtc)
+    if (ScriptRunner.IsRunning("session_guard") && rem < 600) {
+        lastKa := ScriptRunner.LastKeepAliveUtc()
+        if (lastKa = 0 || ScriptRunner.NowUtc() - lastKa >= 60) {
+            LogLine("Less than 10m until next hour - requesting Session Guard keep-alive sweep now.")
+            ScriptRunner.RequestKeepAlive()
+            Sleep 300
+            ScriptRunner.WaitForGuard(30000, () => St.stop)
+        }
+    }
     locLabel := atEgg ? "at egg" : "off egg"
     Note(Format("Hourly wait: {} until top of next hour (~{}m {}s). {} to stop.", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 5000)
     lastTip := 0
@@ -388,11 +403,13 @@ WaitForNextHour(doneHour, atEgg := true, summary := "") {
         cur := HourKey()
         if (cur != doneHour && (Integer(A_Min) > 0 || Integer(A_Sec) >= 5)) {
             ToolTip()
+            ScriptRunner.WaitForGuard(30000, () => St.stop)
+            ScriptRunner.SetScriptBusy("present_delivery", true, 0)
             Note("Top of the hour (" FormatTime(, "HH:mm:ss") ") - returning to presents!")
             return
         }
         now := NowMs()
-        if (atEgg && now - lastJump >= 600000) {
+        if (atEgg && !ScriptRunner.IsRunning("session_guard") && now - lastJump >= 600000) {
             lastJump := now
             FocusGame()
             Tap("Space")
@@ -403,7 +420,7 @@ WaitForNextHour(doneHour, atEgg := true, summary := "") {
             ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left) - {} to stop", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 10, 10
             lastTip := now
         }
-        if atEgg
+        if (atEgg && !ScriptRunner.IsGuardActive())
             Webhook.WatchHatch()
         Nap(1000)
     }
@@ -635,7 +652,7 @@ DeliverAll(initialList := 0) {
             }
             if !list.Count {
                 if (St.lastRawHouses > 0)
-                    throw OcrError("Some houses remain on the list but could not be parsed by OCR.")
+                    throw OcrError("Some houses remain on the list but could not be read.")
                 return
             }
         }
@@ -663,7 +680,7 @@ DeliverAll(initialList := 0) {
                     totalFails := St.houseFails[house]
                     if (fails[house] >= 2 || totalFails >= 3) {
                         LogLine("ERROR: House #" house " missed " totalFails "x after teleport - treating as OCR misread and checking gift station.")
-                        throw OcrError("House #" house " missed " totalFails "x after teleport (likely OCR misread). Checking gift station.")
+                        throw OcrError("House #" house " missed " totalFails "x after teleport. Checking gift station.")
                     }
                     St.since := 99
                     continue
@@ -1005,9 +1022,10 @@ CheckHouseStillOnList(house) {
     return false
 }
 
-ReturnToEgg() {
+ReturnToEgg(skipFirstTp := false) {
     Loop 3 {
-        Teleport()
+        if !(skipFirstTp && A_Index = 1)
+            Teleport()
         Note("Walking to the egg")
         WalkRoute(Net.spawn, Net.egg)
         Nap(100)
@@ -1033,6 +1051,16 @@ ReturnToEgg() {
         }
     }
     throw Error("Could not find the egg.")
+}
+
+TestEgg() {
+    St.pos := 0
+    St.axeEquipped := false
+    Note("Egg test started (F7)...")
+    Teleport()
+    EquipAxe()
+    ReturnToEgg(true)
+    Note("Egg test complete.", 4000)
 }
 
 ; ------------------------------------------------------------------ teleport --
@@ -1338,11 +1366,18 @@ CheckPaused() {
     turnKey := St.turnKeyHeld
     tPause := NowMs()
     ReleaseAll()
+    wasBusy := IniRead(ScriptRunner.ActivityPath, "busy", "present_delivery", "0") = "1"
+    if wasBusy
+        ScriptRunner.SetScriptBusy("present_delivery", false, 0)
     ToolTip "PAUSED - " FormatKeyLabel(Cfg.keyPause) " to resume, " FormatKeyLabel(Cfg.keyStop) " to stop", 10, 10
     while (St.paused && !St.stop)
         Sleep 50
     if St.stop
         throw StopRun("stop")
+    if wasBusy {
+        ScriptRunner.WaitForGuard(30000, () => St.stop)
+        ScriptRunner.SetScriptBusy("present_delivery", true, 0)
+    }
     FocusGame()
     if (turnKey != "")
         SendEvent "{" turnKey " down}"
@@ -1360,8 +1395,8 @@ Nap(ms) {
             throw StopRun("stop")
         if St.paused
             CheckPaused()
-        if (!St.handlingDisconnect && !St.paused && !St.stop && (NowMs() - St.lastDiscCheck >= 4000))
-            MaybeCheckDisconnect()
+        if (!St.paused && !St.stop && (NowMs() - St.lastDiscCheck >= 1000))
+            CheckSessionGuardSignal()
         left := tEnd - ActiveMs()
         if (left <= 0)
             return
@@ -3239,9 +3274,8 @@ LoadSettings() {
         ["teleport", "tpY", "ButtonY", 0.4679],
         ["teleport", "loadMs", "LoadMs", 3000],
         ["teleport", "tpSeconds", "TpSeconds", 14],
-        ["debug", "trace", "Trace", 1],
-        ["debug", "traceOcrFail", "TraceOcrFail", 1],
-        ["reconnect", "rejoinOn276", "RejoinOn276", 0],
+        ["debug", "trace", "Trace", 0],
+        ["debug", "traceOcrFail", "TraceOcrFail", 0],
         ["keybinds", "keyStart", "StartKey", "F1"],
         ["keybinds", "keyStop", "StopKey", "F2"],
         ["keybinds", "keyClose", "CloseKey", "F3"],
@@ -3262,15 +3296,7 @@ LoadSettings() {
         }
         c.%d[2]% := IsNumber(value) ? Number(value) : value
     }
-    legacyVip := IniRead(path, "reconnect", "VipLink", "`n")
-    if (legacyVip != "`n") {
-        legacyVip := Trim(legacyVip)
-        try {
-            if (legacyVip != "" && !SecureVip.HasSaved())
-                SecureVip.Save(legacyVip)
-            IniDelete path, "reconnect", "VipLink"
-        }
-    }
+    ReconnectAccounts.MigrateLegacy()
     c.tpPx := c.tpSeconds * c.speed
     return c
 }
@@ -3294,305 +3320,69 @@ ResetCalibration() {
     Note("Calibration reset. Next " FormatKeyLabel(Cfg.keyStart) " run will auto-calibrate.")
 }
 
-; --------------------------------------------- disconnect OCR & VIP rejoin --
+; ---------------------------------------------- SessionGuard.ahk IPC bridge --
 
-SignInScreenVisible() {
-    hwnd := WinExist(Cfg.window)
-    if !hwnd
-        return false
-    try {
-        WinGetClientPos &x, &y, &w, &h, hwnd
-        text := OCR.FromRect(x, y, w, h, {scale: 2}).Text
-    } catch {
-        return false
-    }
-    return RegExMatch(text, "i)create\s*account") && RegExMatch(text, "i)sign\s*in|log\s*in")
+ReadGuardSignalSeq() {
+    path := ScriptRunner.GuardSignalPath
+    if !FileExist(path)
+        return 0
+    try return Integer(IniRead(path, "signal", "Seq", "0"))
+    return 0
 }
 
-ResolveRobloxRedirect(url) {
-    cur := url
-    Loop 3 {
-        try {
-            req := ComObject("WinHttp.WinHttpRequest.5.1")
-            req.Option[6] := false ; do not follow redirects automatically
-            req.SetTimeouts(3000, 3000, 5000, 5000)
-            req.Open("GET", cur, false)
-            req.Send()
-            status := req.Status
-            if (status >= 300 && status < 400) {
-                loc := Trim(req.GetResponseHeader("Location"))
-                if (loc = "")
-                    break
-                cur := loc
-                if RegExMatch(cur, "i)^roblox(-player)?://")
-                    return cur
-                if (SubStr(cur, 1, 1) = "/")
-                    cur := "https://www.roblox.com" cur
-                continue
-            }
-            break
-        } catch {
-            break
-        }
-    }
-    return cur
-}
-
-ParseVipLaunchUrl(raw, allowHttp := true) {
-    s := Trim(String(raw))
-    if (s = "")
-        return ""
-    if RegExMatch(s, "i)^roblox(-player)?://")
-        return s
-    ; Direct private server game link -> roblox://experiences/start (GUILess, no browser)
-    if RegExMatch(s, "i)^https?://(?:www\.|web\.)?roblox\.com/games/(\d+).*?[?&](?:privateServerLinkCode|linkCode)=([A-Za-z0-9_-]+)", &m)
-        return "roblox://experiences/start?placeId=" m[1] "&linkCode=" m[2]
-    ; Modern Roblox share link -> roblox://navigation/share_links (GUILess, no browser)
-    if RegExMatch(s, "i)^https?://(?:www\.|web\.)?roblox\.com/share(?:-links)?\?", &_) {
-        if RegExMatch(s, "i)[?&]code=([A-Za-z0-9_-]+)", &cm) {
-            linkType := "Server"
-            if RegExMatch(s, "i)[?&]type=([A-Za-z]+)", &tm)
-                linkType := tm[1]
-            return "roblox://navigation/share_links?code=" cm[1] "&type=" linkType
-        }
-    }
-    ; Short link (ro.blox.com) -> resolve redirects headlessly (no browser)
-    if (allowHttp && RegExMatch(s, "i)^https?://ro\.blox\.com/\S+")) {
-        resolved := ResolveRobloxRedirect(s)
-        if (resolved != "" && resolved != s)
-            return ParseVipLaunchUrl(resolved, false)
-    }
-    return ""
-}
-
-MaskVipUri(uri) {
-    return RegExReplace(uri, "i)(code=)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+", "$1$2...")
-}
-
-LaunchVipLink(raw) {
-    url := ParseVipLaunchUrl(raw)
-    if (url = "") {
-        LogLine("ERROR: VIP link could not be converted to a direct roblox:// URI (no browser launched).")
-        return false
-    }
-    if SecureAccount.HasSaved()
-        return SecureAccount.Join(url)
-    try {
-        LogLine("Launching GUILess URI: " MaskVipUri(url))
-        Run url
-        return true
-    } catch Error as e {
-        LogLine("ERROR: Failed to launch direct Roblox URI: " e.Message)
-        return false
-    }
-}
-
-TestVipLink() {
-    raw := SecureVip.Load()
-    if (raw = "") {
-        LogLine("ERROR: No VIP link set. Click Set VIP link first.")
-        return false
-    }
-    url := ParseVipLaunchUrl(raw)
-    if (url = "") {
-        LogLine("ERROR: Invalid VIP link. Use a roblox.com VIP/share link, ro.blox.com link, or roblox:// URI (GUILess, no browser).")
-        return false
-    }
-    LogLine("Testing VIP link (GUILess)...")
-    if LaunchVipLink(raw) {
-        LogLine("VIP link launched directly into Roblox.")
-        return true
-    }
-    return false
-}
-
-DetectDisconnect() {
-    hwnd := WinExist(Cfg.window)
-    if !hwnd
-        return 0
-    try {
-        if (WinGetMinMax(hwnd) = -1)
-            return 0
-        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
-    } catch {
-        return 0
-    }
-    if (cw < 200 || ch < 150)
-        return 0
-    ; Skip if another window (e.g. GUI/browser/Discord) is covering Roblox's center
-    pt := ((cx + cw // 2) & 0xFFFFFFFF) | ((cy + ch // 2) << 32)
-    hitHwnd := DllCall("user32\WindowFromPoint", "int64", pt, "ptr")
-    rootHwnd := hitHwnd ? DllCall("user32\GetAncestor", "ptr", hitHwnd, "uint", 2, "ptr") : 0
-    if (rootHwnd != hwnd)
-        return 0
-    ; Fast neutral-charcoal modal check on centered Roblox dialog (RGB ~58,59,61)
-    if !EnsureGdip()
-        return 0
-    rx0 := Round(cx + cw * 0.245), ry0 := Round(cy + ch * 0.285)
-    rw := Round(cw * 0.51), rh := Round(ch * 0.42)
-    hbm := OCR.CreateHBitmap(rx0, ry0, rw, rh, 0, 1)
-    pBmp := 0
-    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
-        return 0
-    hits := 0
-    try {
-        samples := [[0.07, 0.13], [0.93, 0.13], [0.07, 0.39], [0.93, 0.39], [0.07, 0.65], [0.93, 0.65], [0.50, 0.96]]
-        for sp in samples {
-            px := Min(rw - 1, Max(0, Round(rw * sp[1])))
-            py := Min(rh - 1, Max(0, Round(rh * sp[2])))
-            argb := 0
-            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", px, "int", py, "uint*", &argb) = 0) {
-                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-                if (r >= 44 && r <= 76 && g >= 44 && g <= 76 && b >= 46 && b <= 80 && Abs(r - g) <= 10 && Abs(g - b) <= 10)
-                    hits += 1
-            }
-        }
-    } finally {
-        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
-    }
-    if (hits < 5)
-        return 0
-    ; Run OCR on modal header + body
-    try {
-        res := OCR.FromRect(rx0, ry0, rw, Round(ch * 0.34), {scale: 2})
-        txt := res.Text
-    } catch {
-        return 0
-    }
-    if !RegExMatch(txt, "i)disconnected|error\s*code|same\s*account\s*launched|lost\s*connection|kicked\s*from|server\s*shut|idle\s*for\s*20|reconnect\s*if\s*you\s*prefer|failed\s*to\s*connect|connection\s*lost")
-        return 0
-    code := ""
-    if RegExMatch(txt, "i)error\s*code[:\s]*(-?[0-9IlOoZz]+)", &m) {
-        c := StrUpper(m[1])
-        c := StrReplace(c, "I", "1")
-        c := StrReplace(c, "L", "1")
-        c := StrReplace(c, "O", "0")
-        c := StrReplace(c, "Z", "2")
-        if RegExMatch(c, "^-?\d+$")
-            code := c
-    }
-    return {disconnected: true, code: code, raw: txt}
-}
-
-WaitStopSleep(ms) {
-    tEnd := NowMs() + ms
-    while (NowMs() < tEnd) {
-        if St.stop
-            throw StopRun("stop")
-        Sleep 50
-    }
-}
-
-MaybeCheckDisconnect() {
+CheckSessionGuardSignal() {
     St.lastDiscCheck := NowMs()
-    disc := DetectDisconnect()
-    if disc
-        HandleDisconnect(disc)
-}
-
-HandleDisconnect(disc) {
-    if St.handlingDisconnect
-        return "busy"
-    St.handlingDisconnect := true
+    path := ScriptRunner.GuardSignalPath
+    if !FileExist(path)
+        return
+    seq := ReadGuardSignalSeq()
+    if (seq <= St.lastSignalSeq)
+        return
+    sigType := ""
+    sigMsg := ""
     try {
-        codeLabel := disc.code != "" ? disc.code : "unknown"
-        LogLine("ERROR: Disconnected detected (Error Code: " codeLabel ").")
-        Webhook.Event("Disconnect", "Disconnected (error code " codeLabel ")", "Roblox lost its connection.", 0xFAA61A, true, 20)
+        sigType := IniRead(path, "signal", "Type", "")
+        sigMsg := IniRead(path, "signal", "Msg", "")
+    }
+    if (sigType = "rejoining") {
         ReleaseAll()
-        if (disc.code = "276" && !Cfg.rejoinOn276) {
-            ; same as pressing the Stop key: ends the run, the macro app stays open
-            St.stop := true
-            St.paused := false
-            LogLine("Error 276 detected (Rejoin on 276 is OFF) - stopping the run. Roblox was left open.")
-            Webhook.Event("RejoinFail", "Stopped: error 276", "Rejoin on 276 is off, so the run was stopped and Roblox was left open.", 0xED4245, true, 0, true)
-            Note("Stopped (error 276, rejoin is off).", 0)
-            return "stopped"
-        }
-        vip := SecureVip.Load()
-        if (vip = "" || ParseVipLaunchUrl(vip) = "") {
-            St.paused := true
-            UpdateGuiStatus("paused")
-            LogLine(vip = "" ? "No VIP link set - pausing without closing Roblox." : "Invalid VIP link - pausing without closing Roblox.")
-            Webhook.Event("RejoinFail", "Paused: no usable VIP link", "Error code " codeLabel ". Set a valid VIP link so the macro can rejoin.", 0xED4245, true, 0, true)
-            return "paused"
-        }
-        ; Close Roblox via Alt+F4 (never click Leave)
-        hwnd := WinExist(Cfg.window)
-        if hwnd {
-            Loop 2 {
-                try {
-                    WinActivate hwnd
-                    WinWaitActive hwnd, , 2
-                }
-                SendEvent "!{F4}"
-                tClose := NowMs() + 4000
-                while (NowMs() < tClose) {
-                    if St.stop
-                        throw StopRun("stop")
-                    if !WinExist(Cfg.window)
-                        break
-                    Sleep 100
-                }
-                if !WinExist(Cfg.window)
-                    break
-            }
-            if WinExist(Cfg.window) {
-                try WinClose Cfg.window
-                WaitStopSleep(1500)
-            }
-        }
-        LogLine("Closed Roblox via Alt+F4. Rejoining VIP server...")
-        WaitStopSleep(2000)
-        if !LaunchVipLink(vip) {
-            St.paused := true
-            UpdateGuiStatus("paused")
-            LogLine("ERROR: Could not launch VIP link - pausing.")
-            Webhook.Event("RejoinFail", "Paused: could not launch the VIP link", "Error code " codeLabel ".", 0xED4245, true, 0, true)
-            return "paused"
-        }
-        ; Wait for Roblox window to reappear (up to 60s)
-        tWait := NowMs() + 60000
-        while (NowMs() < tWait) {
+        LogLine("Waiting for Session Guard: " (sigMsg != "" ? sigMsg : "rejoining VIP server..."))
+        tEnd := NowMs() + 90000
+        while (NowMs() < tEnd) {
             if St.stop
                 throw StopRun("stop")
-            if WinExist(Cfg.window)
+            if !ScriptRunner.IsRunning("session_guard")
                 break
+            curSeq := ReadGuardSignalSeq()
+            if (curSeq > seq) {
+                St.lastSignalSeq := curSeq - 1
+                CheckSessionGuardSignal()
+                return
+            }
             Sleep 250
         }
-        if !WinExist(Cfg.window) {
-            St.paused := true
-            UpdateGuiStatus("paused")
-            LogLine("ERROR: VIP rejoin timed out (Roblox window did not open) - pausing.")
-            Webhook.Event("RejoinFail", "Paused: Roblox did not open", "The VIP rejoin timed out after 60 seconds.", 0xED4245, true, 0, true)
-            return "paused"
-        }
-        WaitStopSleep(3500)
-        try ForceWindowSize(800, 600)
-        WaitStopSleep(8500)
-        St.lastDiscCheck := NowMs()
-        if SignInScreenVisible() {
-            St.paused := true
-            UpdateGuiStatus("paused")
-            LogLine("ERROR: Roblox opened on the sign-in screen - pausing. Set your account in the app window.")
-            Webhook.Event("RejoinFail", "Paused: Roblox opened on the sign-in screen", "Set the account in the app window so the rejoin can log in.", 0xED4245, true, 0, true)
-            return "paused"
-        }
-        if (again := DetectDisconnect()) {
-            LogLine("ERROR: Still disconnected after VIP rejoin (Error Code: " (again.code != "" ? again.code : "unknown") ") - pausing.")
-            Webhook.Event("RejoinFail", "Paused: still disconnected after rejoining", "Error code " (again.code != "" ? again.code : "unknown") ".", 0xED4245, true, 0, true)
-            St.paused := true
-            UpdateGuiStatus("paused")
-            return "paused"
-        }
-        LogLine("Rejoined VIP server! Restarting delivery cycle.")
-        Webhook.Event("Rejoin", "Rejoined the VIP server", "Recovered from error code " codeLabel ". Restarting the delivery cycle.", 0x3BA55D, true, 20)
+        St.lastSignalSeq := seq
+        return
+    }
+    St.lastSignalSeq := seq
+    if (sigType = "reconnected") {
         St.pos := 0
         St.zoomed := false
-        St.axeEquipped := false    ; a fresh join has nothing equipped
-        St.handlingDisconnect := false
+        St.axeEquipped := false
+        LogLine("Session Guard rejoined VIP server - restarting delivery cycle.")
         throw ReconnectedRun("reconnected")
-    } finally {
-        St.handlingDisconnect := false
+    }
+    if (sigType = "stopped") {
+        St.stop := true
+        St.paused := false
+        Note("Stopped by Session Guard (" (sigMsg != "" ? sigMsg : "error 276") ").", 0)
+        throw StopRun("session guard stop")
+    }
+    if (sigType = "paused") {
+        St.paused := true
+        UpdateGuiStatus("paused")
+        LogLine("Paused by Session Guard: " (sigMsg != "" ? sigMsg : "rejoin failed."))
+        CheckPaused()
     }
 }
 
