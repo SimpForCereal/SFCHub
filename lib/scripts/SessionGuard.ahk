@@ -174,16 +174,18 @@ Tick() {
         }
     }
 
-    ; 2) Keep-alive sweep (respects busy lock from PresentDelivery & future scripts)
+    ; 2) Keep-alive sweep (cooperative turn-taking: never overrules an active macro cycle)
     forceFlag := FileExist(KeepAliveFlag) != ""
     reason := ShouldRunKeepAlive(nowUtc, forceFlag, &targetUtc)
     if (reason != "") {
         macrosBusy := ScriptRunner.AreMacrosBusy("session_guard")
-        if (macrosBusy && reason != "manual") {
-            Phase := "deferred"
+        if macrosBusy {
+            if (Phase != "deferred") {
+                Phase := "deferred"
+                WriteState()
+                LogLine("Keep-alive (" reason ") waiting for active macro cycle to finish...")
+            }
         } else {
-            if forceFlag
-                try FileDelete KeepAliveFlag
             RunKeepAliveSweep(reason, targetUtc)
             if ShouldStop()
                 ExitApp()
@@ -192,6 +194,7 @@ Tick() {
         }
     } else if (Phase = "deferred" && !ScriptRunner.AreMacrosBusy("session_guard")) {
         Phase := "idle"
+        WriteState()
     }
 
     if (nowMs - LastBeat >= 1000) {
@@ -235,6 +238,8 @@ RunKeepAliveSweep(reason, targetUtc := 0) {
     }
     nowUtc := ScriptRunner.NowUtc()
     if !targets.Length {
+        if (reason = "manual" && FileExist(KeepAliveFlag))
+            try FileDelete KeepAliveFlag
         LastKeepAlive := nowUtc
         NextKeepAlive := nowUtc + KeepAliveIntervalSec
         if (targetUtc > 0)
@@ -243,6 +248,15 @@ RunKeepAliveSweep(reason, targetUtc := 0) {
         return
     }
 
+    ; Final race check right before claiming GuardActive so we never overrule a macro
+    ; that started a new cycle in the same millisecond.
+    if ScriptRunner.AreMacrosBusy("session_guard") {
+        Phase := "deferred"
+        WriteState()
+        return
+    }
+    if (reason = "manual" && FileExist(KeepAliveFlag))
+        try FileDelete KeepAliveFlag
     GuardActive := true
     Phase := "keepalive"
     WriteState()
@@ -261,7 +275,7 @@ RunKeepAliveSweep(reason, targetUtc := 0) {
                 aborted := true
                 break
             }
-            if (reason != "manual" && ScriptRunner.AreMacrosBusy("session_guard")) {
+            if (ScriptRunner.AreMacrosBusy("session_guard")) {
                 LogLine("Keep-alive sweep paused — a macro became busy.")
                 aborted := true
                 break
@@ -516,7 +530,7 @@ HandleAccountDisconnect(acct, hwnd, disc, savedSpotOverride := 0, restoreZ := tr
                 LogLine("[" acct.name "] Restored window placement (" FormatWindowSpot(savedSpot) ").")
             }
         } else if isPd {
-            try ForceWindowClientSize(newHwnd, 800, 600)
+            try ForceWindowClientSize(newHwnd, 1024, 768)
         }
 
         ; Poll dynamically up to ~30s so slower multi-account launches settle before checking state

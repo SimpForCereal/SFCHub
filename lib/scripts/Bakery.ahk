@@ -29,6 +29,7 @@ SendMode "Event"
 SetKeyDelay -1, -1
 SetMouseDelay 10
 DllCall("SetThreadDpiAwarenessContext", "ptr", -4, "ptr")
+DllCall("Winmm\timeBeginPeriod", "UInt", 1)
 
 global APP_ROOT := FileExist(A_ScriptDir "\App.ahk") ? A_ScriptDir : ResolveParent(A_ScriptDir, 2)
 
@@ -42,7 +43,9 @@ global StatePath := ScriptRunner.BakeryStatePath
 global StopFlag := ScriptRunner.BakeryStopFlag
 global PauseFlag := ScriptRunner.BakeryPauseFlag
 global Held := Map()
-global Stats := {phase: "starting", loops: 0, cookiesMade: 0, cookiesSold: 0, vipSold: 0, devSold: 0, lastValue: 0, bestValue: 0, vipsSkipped: 0, retries: 0, ocrFixes: 0}
+global Stats := {phase: "starting", loops: 0, cookiesMade: 0, cookiesSold: 0, vipSold: 0, devSold: 0, lastValue: 0, bestValue: 0, vipsSkipped: 0, retries: 0, ocrFixes: 0, shelfNudgeMs: 0}
+global AlignGain := {x: 0.0016, y: 0.0011}
+global LastCookieCardText := ""
 global Zoomed := false
 global AxeEquipped := false
 global Frames := []
@@ -103,7 +106,7 @@ RunBakeryLoop() {
             SetupCamera()
             if (Cfg.equipAxe && !AxeEquipped)
                 EquipAxe()
-            SleepCheck(300)
+            SleepCheck(600)
             WalkToDoughStation()
             loopsSinceReset := 0
         } else {
@@ -116,6 +119,7 @@ RunBakeryLoop() {
         ; 1. Dough Station (E with verified retry; NEVER throw a high-value or unreadable leftover cookie onto Sell Shelf)
         Stats.phase := "dough"
         WriteState()
+        AlignStation("Dough")
         CaptureFrame("st1_dough_before")
         gotDough := false
         if IsCurrentCookieVisible() {
@@ -137,10 +141,10 @@ RunBakeryLoop() {
                     Stats.retries += 1
                     LogLine("Dough: input did not register — retrying E (" (A_Index - 1) "/2)...")
                     try Webhook.Event("BakeryRetry", "Bakery: Dough E retry", "Dough input missed — retried E (" (A_Index - 1) "/2).", 0xFAA61A, false, 45)
-                    SleepCheck(120)
+                    SleepCheck(180)
                 }
                 TapKey(Cfg.interactKey)
-                SleepCheck(Cfg.afterDoughMs)
+                SleepCheck(Max(600, Cfg.afterDoughMs))
                 CaptureFrame("st1_dough_after" (A_Index > 1 ? "_r" A_Index : ""))
                 if (VerifyStationToast("dough", "i)\bd[o0][uv]gh", A_Index = 3 ? 3 : 1, A_Index = 3) || IsCurrentCookieVisible()) {
                     gotDough := true
@@ -168,7 +172,8 @@ RunBakeryLoop() {
         WriteState()
         HoldWalkMs(Cfg.rightKey, Cfg.cutterStepMs)
         HoldWalkMs(Cfg.forwardKey, Cfg.cutterForwardMs)
-        SleepCheck(120)
+        SleepCheck(300)
+        AlignStation("Cutter")
         CaptureFrame("st2_cutter_before")
         LogLine("Station 2: Using Cookie Cutter...")
         TapKey(Cfg.interactKey)
@@ -182,7 +187,7 @@ RunBakeryLoop() {
         Loop 3 {
             CheckFlags()
             TapKey(Cfg.interactKey)
-            SleepCheck(300)
+            SleepCheck(350)
             if (CutterPromptState() != "take")
                 break
             if (A_Index < 3) {
@@ -191,15 +196,29 @@ RunBakeryLoop() {
                 try Webhook.Event("BakeryRetry", "Bakery: Cutter Take retry", "'Take Cookie' prompt stayed open — retried E (" A_Index "/2).", 0xFAA61A, false, 45)
             }
         }
-        SleepCheck(120)
+        SleepCheck(250)
+        didPreOvenReset := false
+        rareHint := ReadCookieDoughHint()
+        if (rareHint != "") {
+            didPreOvenReset := true
+            ResetToOvenForRareCookie(rareHint, &loopsSinceReset)
+        }
 
         ; 3. Oven (step back to clear hearth edge, move right, E with green-bar retry, wait until "Perfect!", verified pull E)
         Stats.phase := "oven"
         WriteState()
-        HoldWalkMs(Cfg.backKey, Cfg.ovenBackMs)
-        HoldWalkMs(Cfg.rightKey, Cfg.ovenStepMs)
-        HoldWalkMs(Cfg.forwardKey, Cfg.ovenForwardMs)
-        SleepCheck(120)
+        if !didPreOvenReset {
+            HoldWalkMs(Cfg.backKey, Cfg.ovenBackMs)
+            HoldWalkMs(Cfg.rightKey, Cfg.ovenStepMs)
+            HoldWalkMs(Cfg.forwardKey, Cfg.ovenForwardMs)
+            SleepCheck(300)
+            rareHint := ReadCookieDoughHint()
+            if (rareHint != "") {
+                didPreOvenReset := true
+                ResetToOvenForRareCookie(rareHint, &loopsSinceReset)
+            }
+        }
+        AlignStation("Oven")
         CaptureFrame("st3_oven_before")
         LogLine("Station 3: Baking cookie — waiting for Perfect!...")
         TapKey(Cfg.interactKey)
@@ -211,7 +230,7 @@ RunBakeryLoop() {
             SleepCheck(260)
             Loop 2 {
                 CheckFlags()
-                if !FindOvenGreenZone()
+                if !FindOvenGreenZone(true)
                     break
                 Stats.retries += 1
                 LogLine("Oven: baking bar still visible after pull — retrying E (" A_Index "/2)...")
@@ -220,11 +239,11 @@ RunBakeryLoop() {
                 SleepCheck(260)
             }
         } else {
-            SleepCheck(Cfg.afterOvenMs)
+            SleepCheck(Max(650, Cfg.afterOvenMs))
         }
         LogLine(gotPerfect ? "Oven: Pulled out on Perfect!" : "Oven: Timeout reached — pulled cookie out.")
         if gotPerfect
-            SleepCheck(Max(0, Cfg.afterOvenMs - 260))
+            SleepCheck(Max(390, Cfg.afterOvenMs - 260))
         CaptureFrame("st3_oven_after")
         if !gotPerfect {
             LogLine("FAILSAFE: Oven missed Perfect! — teleport-resetting next cycle.")
@@ -234,20 +253,32 @@ RunBakeryLoop() {
         }
 
         ; 4. Decoration Station (step back to clear oven hearth, move right, nudge forward, E, wait, E to take cookie)
+        decorDrift := false
         Stats.phase := "decorate"
         WriteState()
+        ; Closed-loop X trim using the Oven green bar position (centered ~0.505).
+        decorStep := Cfg.decorStepMs
+        if (gotPerfect && ovenRes.zoneMid >= 0 && Abs(0.505 - ovenRes.zoneMid) >= 0.035) {
+            xTrim := Max(-90, Min(130, Round((0.505 - ovenRes.zoneMid) * 500)))
+            decorStep := Max(120, Cfg.decorStepMs - xTrim)
+            if Cfg.trace
+                LogLine(Format("TRACE Oven-trim: fx={:.3f} -> Decor right {}ms ({:+d}ms)", ovenRes.zoneMid, decorStep, -xTrim))
+        }
         HoldWalkMs(Cfg.backKey, Cfg.decorBackMs)
-        HoldWalkMs(Cfg.rightKey, Cfg.decorStepMs)
+        HoldWalkMs(Cfg.rightKey, decorStep)
         HoldWalkMs(Cfg.forwardKey, Cfg.decorForwardMs)
-        SleepCheck(120)
+        SleepCheck(300)
+        AlignStation("Decor")
         CaptureFrame("st4_decor_before")
         LogLine("Station 4: Decorating cookie...")
         TapKey(Cfg.interactKey)
-        WaitDecoratingDone()
+        decorOk := WaitDecoratingDone()
         CaptureFrame("st4_decor_after")
         TapKey(Cfg.interactKey)
-        SleepCheck(180)
+        SleepCheck(400)
         CaptureFrame("st4_decor_taken")
+        if !decorOk
+            decorDrift := true
         if !VerifyStationToast("decor", "i)(?:ready\s*to\s*se[l1]{2}|to\s*se[l1]{2}|your\s*cook)") {
             firstCycle := true
             FlushFrames()
@@ -260,7 +291,7 @@ RunBakeryLoop() {
         ; 5. Read Current Cookie Total Value (retry once if unreadable so we never blindly dump a high-value cookie)
         val := ReadCookieValue()
         if (val < 0) {
-            SleepCheck(250)
+            SleepCheck(350)
             val := ReadCookieValue()
         }
         Stats.lastValue := val
@@ -281,9 +312,16 @@ RunBakeryLoop() {
             LogLine("FAILSAFE: Oven missed Perfect! — teleport-resetting next cycle.")
             try Webhook.Event("BakeryRetry", "Bakery: Oven missed Perfect!", "Timed out waiting for Perfect! bar — resetting after clearing cookie.", 0xFAA61A, false, 45)
             forceReset := true
-        } else if (ovenRes.zoneMid >= 0 && (ovenRes.zoneMid < 0.36 || ovenRes.zoneMid > 0.60)) {
+        } else if (ovenRes.zoneMid >= 0 && (ovenRes.zoneMid < 0.30 || ovenRes.zoneMid > 0.70)) {
             LogLine(Format("FAILSAFE: Oven drifted off center (fx={:.3f}) — teleport-resetting next cycle.", ovenRes.zoneMid))
             try Webhook.Event("BakeryRetry", "Bakery: Oven drift resync", Format("Green bar drifted off center (fx={:.3f}) — teleport-resetting next loop.", ovenRes.zoneMid), 0xFAA61A, false, 45)
+            forceReset := true
+        } else if (ovenRes.zoneY0 >= 0.232) {
+            LogLine(Format("FAILSAFE: Oven bar shifted low (y0={:.3f}, cols={}) — teleport-resetting next cycle.", ovenRes.zoneY0, ovenRes.zoneCols))
+            try Webhook.Event("BakeryRetry", "Bakery: Oven drift resync", Format("Oven bar shifted low (y0={:.3f}, cols={}) — teleport-resetting next loop.", ovenRes.zoneY0, ovenRes.zoneCols), 0xFAA61A, false, 45)
+            forceReset := true
+        } else if decorDrift {
+            LogLine("FAILSAFE: Decor wait hit ceiling — teleport-resetting next cycle.")
             forceReset := true
         }
         if (val < 0) {
@@ -304,6 +342,15 @@ RunBakeryLoop() {
             HandleHighValueCookie(val, false)
             ; Always teleport cleanly back to the Bakery after a VIP/Dev sale
             firstCycle := true
+        } else if (val < 0 && !gotPerfect && !IsHighValueCardHint(LastCookieCardText)) {
+            LogLine("Burnt fallback: oven missed Perfect and cookie is unreadable (no rare dough/shape hint) — placing on Sell Shelf.")
+            try Webhook.Event("BakeryBurnt", "Bakery: Burnt cookie cleared", "Oven missed Perfect and card was unreadable (no rare dough/shape) — placed on Sell Shelf.", 0x95A5A6, false, 30)
+            deposited := DepositToSellShelf()
+            if !deposited {
+                LogLine("FAILSAFE: Cookie still held after Sell Shelf — teleport-resetting next cycle.")
+                forceReset := true
+            }
+            firstCycle := true
         } else if (val < 0 && !Cfg.sellUnreadable && (Cfg.waitForVip || Cfg.waitForDev)) {
             LogLine("SAFETY: Cookie value unreadable after retry — holding for VIP/Dev instead of Sell Shelf (SellUnreadable=0).")
             try Webhook.Event("BakerySafety", "Bakery: Unreadable cookie safety hold", "Could not read cookie value after retry — holding for VIP/Dev instead of throwing on Sell Shelf.", 0xFAA61A, true, 15)
@@ -319,6 +366,7 @@ RunBakeryLoop() {
                 firstCycle := true
             else
                 loopsSinceReset += 1
+            SleepCheck(1800) ; unhurried pacing between cycles
         }
         FlushFrames()
         WriteState()
@@ -327,22 +375,23 @@ RunBakeryLoop() {
 
 DepositToSellShelf() {
     global Stats
+    Stats.shelfNudgeMs := 0
     Stats.phase := "shelf"
     WriteState()
     HoldWalkMs(Cfg.rightKey, Cfg.shelfStepMs)
     HoldWalkMs(Cfg.forwardKey, Cfg.shelfForwardMs)
-    SleepCheck(120)
+    SleepCheck(300)
     CaptureFrame("shelf_before")
     LogLine("Placing cookie on Sell Shelf...")
     TapKey(Cfg.interactKey)
-    SleepCheck(Cfg.afterShelfMs)
+    SleepCheck(Max(650, Cfg.afterShelfMs))
     Loop 2 {
         if !IsCurrentCookieVisible()
             break
         LogLine("Sell Shelf: cookie still held — retrying E (" A_Index "/2)...")
-        SleepCheck(250)
-        TapKey(Cfg.interactKey)
         SleepCheck(300)
+        TapKey(Cfg.interactKey)
+        SleepCheck(400)
     }
     if IsCurrentCookieVisible()
         return false
@@ -350,7 +399,7 @@ DepositToSellShelf() {
     return true
 }
 
-HandleHighValueCookie(val, devOnly := false) {
+HandleHighValueCookie(val, devOnly := false, fromLeftover := false) {
     global Stats
     valLabel := val >= 0 ? FormatValue(val) : "unreadable (safety hold)"
     Stats.phase := "walking_helpers"
@@ -363,10 +412,13 @@ HandleHighValueCookie(val, devOnly := false) {
         try Webhook.Event("BakeryVipReady", "Bakery: High-value cookie ready", "Holding cookie worth " valLabel " at Counter for a VIP or Dev Customer.", 0xFAA61A, true, 0)
     }
 
-    ; 1) Walk South past the Sell Shelf chest, then East onto the Helpers platform so the GUI opens
-    HoldWalkMs(Cfg.backKey, Cfg.toHelpersBackMs)
+    ; 1) Walk South past the Sell Shelf chest, then East onto the Helpers platform so the GUI opens.
+    ;    Leftover path from Dough stops at Z0 (~145ms behind normal Decor's Z), so subtract that offset.
+    decorZOffset := fromLeftover ? Max(0, Cfg.cutterForwardMs - Cfg.ovenBackMs + Cfg.ovenForwardMs - Cfg.decorBackMs + Cfg.decorForwardMs) : 0
+    helpersBack := Max(100, Cfg.toHelpersBackMs - decorZOffset)
+    HoldWalkMs(Cfg.backKey, helpersBack)
     HoldWalkMs(Cfg.rightKey, Cfg.toHelpersRightMs)
-    SleepCheck(200)
+    SleepCheck(250)
     CaptureFrame("helpers_before_e")
     guiReady := OpenHelpersPopup(true)
     CaptureFrame("helpers_open")
@@ -375,7 +427,7 @@ HandleHighValueCookie(val, devOnly := false) {
     HoldWalkMs(Cfg.leftKey, Cfg.benchToCounterLeftMs)
     HoldWalkMs(Cfg.forwardKey, Cfg.benchToCounterMs)
     HoldWalkMs(Cfg.rightKey, Cfg.benchToCounterRightMs)
-    SleepCheck(150)
+    SleepCheck(250)
     CaptureFrame("counter_waiting")
     FlushFrames()
     if !guiReady
@@ -383,14 +435,17 @@ HandleHighValueCookie(val, devOnly := false) {
 
     Stats.phase := devOnly ? "waiting_dev" : "waiting_vip"
     WriteState()
+    bakeryHwnd := WinExist(Cfg.window)
     ; Temporarily release busy lock while passively watching for the target customer toast
     ; so SessionGuard can keep all sessions alive during long waits.
+    ; PrintWindow keeps scanning bakeryHwnd even while covered by other Roblox windows.
     ; Do NOT disable Helper 5 yet — only disable once the customer enters.
     ScriptRunner.SetScriptBusy("bakery", false, 0)
     waitT0 := A_TickCount
     skippedThisWait := 0
+    roleToast := ""
     waitMaxMs := devOnly ? (Cfg.devWaitMaxSec > 0 ? Cfg.devWaitMaxSec * 1000 : 0) : Cfg.vipWaitMaxSec * 1000
-    role := WaitForCustomer(waitMaxMs, devOnly, valLabel, &skippedThisWait, waitT0)
+    role := WaitForCustomer(waitMaxMs, devOnly, valLabel, &skippedThisWait, waitT0, &roleToast, &bakeryHwnd)
 
     ; Optional fallback: if a Dev wait times out and DevTimeoutFallbackVip=1 (with WaitForVip=1),
     ; fall back to waiting for a VIP/Dev instead of discarding an expensive cookie on reset.
@@ -399,13 +454,14 @@ HandleHighValueCookie(val, devOnly := false) {
         try Webhook.Event("BakeryTimeout", "Bakery: Dev wait timed out (fallback to VIP)", "Held " valLabel " for " FormatDurSec(Cfg.devWaitMaxSec) " (" skippedThisWait " VIPs skipped). Falling back to VIP/Dev.", 0xFAA61A, true, 15)
         Stats.phase := "waiting_vip"
         WriteState()
-        role := WaitForCustomer(Cfg.vipWaitMaxSec * 1000, false, valLabel, &skippedThisWait, waitT0)
+        role := WaitForCustomer(Cfg.vipWaitMaxSec * 1000, false, valLabel, &skippedThisWait, waitT0, &roleToast, &bakeryHwnd)
     }
 
     waitedSec := (A_TickCount - waitT0) // 1000
-    ScriptRunner.WaitForGuard(30000, () => FileExist(StopFlag) != "")
+    ; Claim busy BEFORE WaitForGuard() so an active sweep pauses immediately for the sale.
     ScriptRunner.SetScriptBusy("bakery", true, 0)
-    EnsureRobloxFocus()
+    ScriptRunner.WaitForGuard(30000, () => FileExist(StopFlag) != "")
+    EnsureRobloxFocus(bakeryHwnd)
 
     if (role = "") {
         waitLabel := devOnly ? ("Dev (" Cfg.devWaitMaxSec "s)") : ("VIP/Dev (" Cfg.vipWaitMaxSec "s)")
@@ -417,7 +473,7 @@ HandleHighValueCookie(val, devOnly := false) {
     }
 
     roleName := (role = "dev") ? "Dev Customer" : "VIP Customer"
-    LogLine(roleName " approached! Disabling Helper 5 and selling at Counter...")
+    LogLine(roleName " approached! [toast: " (roleToast != "" ? SubStr(roleToast, 1, 100) : "?") "] Disabling Helper 5 and selling at Counter...")
     CaptureFrame(role "_detected")
     try Webhook.Event("BakeryApproach", "Bakery: " roleName " approached", "Attempting to sell cookie worth " valLabel " after waiting " FormatDurSec(waitedSec) (skippedThisWait > 0 ? " (" skippedThisWait " VIP(s) skipped)" : "") ".", (role = "dev") ? 0x9B59B6 : 0x3BA55D, true, 0)
 
@@ -438,7 +494,7 @@ HandleHighValueCookie(val, devOnly := false) {
 
     sold := false
     payout := ""
-    Loop 3 {
+    Loop 5 {
         CheckFlags()
         TapKey(Cfg.interactKey)
         SleepCheck(900)
@@ -549,18 +605,336 @@ SetupCamera() {
     FlushFrames()
 }
 
+; ----------------------------------------------------------------------------
+; Closed-loop station alignment (ProximityPrompt box tracking).
+; ----------------------------------------------------------------------------
+AlignStation(name, search := false) {
+    global AlignGain
+    if !Cfg.alignEnabled
+        return -1
+    tx := Cfg.%"align" name "X"%, ty := Cfg.%"align" name "Y"%
+    p := LocatePrompt(name, tx, ty, 0.28, 0.13)
+    if !p
+        p := LocatePrompt(name, tx, ty, 0.55, 0.34, true)
+    if (!p && search)
+        p := AlignSearch(name, tx, ty)
+    if !p {
+        if Cfg.trace
+            LogLine(Format("TRACE Align {}: prompt not visible{}", name, search ? " (search failed)" : ""))
+        return 0
+    }
+    first := p
+    nudges := 0
+    verified := false
+    Loop 5 {
+        CheckFlags()
+        ex := p.cx - tx, ey := p.cy - ty
+        nx := Abs(ex) / 0.030, ny := Abs(ey) / 0.025
+        if (nx <= 1 && ny <= 1)
+            break
+        if (!verified) {
+            if !PromptTextMatches(name, p) {
+                if Cfg.trace
+                    LogLine(Format("TRACE Align {}: ignored non-matching dark box ({:.3f},{:.3f} f={:.2f})", name, p.cx, p.cy, p.fill))
+                return 0
+            }
+            verified := true
+        }
+        axis := (ny > 1) ? "y" : "x"
+        if (axis = "y") {
+            ms := Min(260, Max(25, Round(Abs(ey) / AlignGain.y * 0.85)))
+            key := (ey > 0) ? Cfg.backKey : Cfg.forwardKey
+            signed := (ey > 0) ? -ms : ms
+        } else {
+            ms := Min(260, Max(25, Round(Abs(ex) / AlignGain.x * 0.85)))
+            key := (ex > 0) ? Cfg.rightKey : Cfg.leftKey
+            signed := (ex > 0) ? ms : -ms
+        }
+        HoldWalkMs(key, ms)
+        nudges += 1
+        SleepCheck(180)
+        q := LocatePrompt(name, tx, ty, 0.28, 0.13)
+        if !q
+            q := LocatePrompt(name, tx, ty, 0.55, 0.34, true)
+        if !q {
+            if Cfg.trace
+                LogLine(Format("TRACE Align {}: lost prompt after {} {}ms", name, axis, signed))
+            return 1
+        }
+        if (ms >= 30) {
+            if (axis = "y")
+                gObs := (q.cy - p.cy) / signed
+            else
+                gObs := -(q.cx - p.cx) / signed
+            if (gObs >= 0.0005 && gObs <= 0.0050) {
+                if (axis = "y")
+                    AlignGain.y := 0.5 * AlignGain.y + 0.5 * gObs
+                else
+                    AlignGain.x := 0.5 * AlignGain.x + 0.5 * gObs
+            }
+        }
+        p := q
+    }
+    if (Cfg.trace && (nudges > 0 || Abs(first.cx - tx) > 0.03 || Abs(first.cy - ty) > 0.025))
+        LogLine(Format("TRACE Align {}: ({:.3f},{:.3f}) -> ({:.3f},{:.3f}) target ({:.3f},{:.3f}) nudges={} gain=({:.4f},{:.4f})", name, first.cx, first.cy, p.cx, p.cy, tx, ty, nudges, AlignGain.x, AlignGain.y))
+    return 1
+}
+
+AlignSearch(name, tx, ty) {
+    offsets := [[0, 90], [0, 170], [110, 90], [-110, 90], [0, -90], [110, 0], [-110, 0]]
+    curX := 0, curZ := 0
+    if Cfg.trace
+        LogLine("TRACE Align " name ": no prompt - probing nearby spots...")
+    for off in offsets {
+        CheckFlags()
+        dx := off[1] - curX, dz := off[2] - curZ
+        if (dz != 0)
+            HoldWalkMs(dz > 0 ? Cfg.forwardKey : Cfg.backKey, Abs(dz))
+        if (dx != 0)
+            HoldWalkMs(dx > 0 ? Cfg.rightKey : Cfg.leftKey, Abs(dx))
+        curX := off[1], curZ := off[2]
+        SleepCheck(180)
+        p := LocatePrompt(name, tx, ty, 0.46, 0.26, true)
+        if p {
+            LogLine(Format("Align {}: prompt found after probing (dx={}ms dz={}ms).", name, curX, curZ))
+            return p
+        }
+    }
+    if (curZ != 0)
+        HoldWalkMs(curZ > 0 ? Cfg.backKey : Cfg.forwardKey, Abs(curZ))
+    if (curX != 0)
+        HoldWalkMs(curX > 0 ? Cfg.leftKey : Cfg.rightKey, Abs(curX))
+    SleepCheck(120)
+    return 0
+}
+
+LocatePrompt(name, tx, ty, gateX, gateY, verifyText := false) {
+    hwnd := WinExist(Cfg.window)
+    if (!hwnd || !EnsureGdip())
+        return 0
+    boxes := []
+    try {
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        if (cw < 200 || ch < 150)
+            return 0
+        hbm := OCR.CreateHBitmap(cx, cy, cw, ch, 0, 1)
+        pBmp := 0
+        if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+            return 0
+        try {
+            boxes := PromptBoxesInBitmap(pBmp, cw, ch)
+        } finally {
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+        }
+    } catch {
+        return 0
+    }
+    groups := []
+    for b in boxes {
+        if (Abs(b.cx - tx) > gateX || Abs(b.cy - ty) > gateY)
+            continue
+        dupe := false
+        for g in groups {
+            if (Abs(g.cx - b.cx) < 0.07 && Abs(g.cy - b.cy) < 0.05) {
+                dupe := true
+                break
+            }
+        }
+        if !dupe
+            groups.Push(b)
+    }
+    if (groups.Length = 0)
+        return 0
+    if (groups.Length = 1 && !verifyText)
+        return groups[1]
+    for g in groups {
+        if PromptTextMatches(name, g)
+            return g
+    }
+    return 0
+}
+
+PromptTextMatches(name, box) {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return false
+    try {
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        rx := Round(cx + cw * Max(0, box.x - 0.01)), ry := Round(cy + ch * Max(0, box.y - 0.01))
+        rw := Round(cw * (box.w + 0.02)), rh := Round(ch * (box.h + 0.02))
+        txt := OcrRectPadded(rx, ry, rw, rh, 2.5, 16)
+        pat := (name = "Dough") ? "i)d[o0][uv][gqch]h?|tak[e3c]\s*d[o0][uv]"
+            : (name = "Cutter") ? "i)c[uv]tt?[e3c]r|\bc[uv][tl1!i]\b|c[o0]{2}k[e3c]|tak[e3c]\s*c[o0]{2}k"
+            : (name = "Oven") ? "i)[o0][uv][e3c]n|\bb[a4]k[e3c]\b"
+            : "i)d[e3c]c[o0]r"
+        return RegExMatch(txt, pat) > 0
+    }
+    return false
+}
+
+PromptBoxesInBitmap(pBmp, bw, bh) {
+    rx0 := 0, rx1 := Round(bw * 0.99)
+    ry0 := Round(bh * 0.24), ry1 := Round(bh * 0.78)
+    step := Max(3, Round(bw / 256))
+    cols := (rx1 - rx0) // step, rows := (ry1 - ry0) // step
+    if (cols < 20 || rows < 10)
+        return []
+    rect := Buffer(16, 0), bmd := Buffer(32, 0)
+    NumPut("int", 0, "int", 0, "int", bw, "int", bh, rect)
+    if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd)
+        return []
+    W1 := cols + 1
+    ii := Buffer(W1 * (rows + 1) * 4, 0)
+    try {
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        r := 0
+        while (r < rows) {
+            row := scan0 + (ry0 + r * step) * stride
+            c := 0, rowSum := 0
+            while (c < cols) {
+                off := row + (rx0 + c * step) * 4
+                mx := Max(NumGet(off, 0, "uchar"), NumGet(off, 1, "uchar"), NumGet(off, 2, "uchar"))
+                if (mx >= 26 && mx <= 118)
+                    rowSum += 1
+                NumPut("int", NumGet(ii, (r * W1 + c + 1) * 4, "int") + rowSum, ii, ((r + 1) * W1 + c + 1) * 4)
+                c += 1
+            }
+            r += 1
+        }
+    } finally {
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
+    }
+    boxH := Max(4, Round(0.090 * bh / step))
+    best := []
+    for wFrac in [0.095, 0.115, 0.135, 0.155, 0.175, 0.195, 0.215] {
+        boxW := Max(6, Round(wFrac * bw / step))
+        padC := 2, padR := 2
+        r0 := padR
+        while (r0 + boxH + padR <= rows) {
+            c0 := padC
+            while (c0 + boxW + padC <= cols) {
+                s := NumGet(ii, ((r0 + boxH) * W1 + c0 + boxW) * 4, "int") - NumGet(ii, (r0 * W1 + c0 + boxW) * 4, "int")
+                    - NumGet(ii, ((r0 + boxH) * W1 + c0) * 4, "int") + NumGet(ii, (r0 * W1 + c0) * 4, "int")
+                fill := s / (boxW * boxH)
+                if (fill >= 0.68) {
+                    oc0 := c0 - padC, orr0 := r0 - padR, oc1 := c0 + boxW + padC, or1 := r0 + boxH + padR
+                    so := NumGet(ii, (or1 * W1 + oc1) * 4, "int") - NumGet(ii, (orr0 * W1 + oc1) * 4, "int")
+                        - NumGet(ii, (or1 * W1 + oc0) * 4, "int") + NumGet(ii, (orr0 * W1 + oc0) * 4, "int")
+                    ringArea := (boxW + 2 * padC) * (boxH + 2 * padR) - boxW * boxH
+                    ring := (so - s) / ringArea
+                    score := fill - ring
+                    if (ring <= 0.40 && score >= 0.20)
+                        best.Push({score: score, fill: fill, c0: c0, r0: r0, bw: boxW, bh: boxH})
+                }
+                c0 += 2
+            }
+            r0 += 2
+        }
+    }
+    n := best.Length
+    i := 2
+    while (i <= n) {
+        key := best[i], j := i - 1
+        while (j >= 1 && best[j].score < key.score) {
+            best[j + 1] := best[j]
+            j -= 1
+        }
+        best[j + 1] := key
+        i += 1
+    }
+    out := []
+    for cand in best {
+        ccx := cand.c0 + cand.bw / 2, ccy := cand.r0 + cand.bh / 2
+        dup := false
+        for o in out {
+            if (Abs(ccx - o.mx) < cand.bw * 0.6 && Abs(ccy - o.my) < cand.bh * 1.2) {
+                dup := true
+                break
+            }
+        }
+        if dup
+            continue
+        yA := cand.r0, yB := cand.r0 + cand.bh
+        left := cand.c0, right := cand.c0 + cand.bw
+        Loop 14 {
+            if (left - 1 < 0 || PromptIIColFill(ii, W1, left - 1, yA, yB) < 0.55)
+                break
+            left -= 1
+        }
+        Loop 14 {
+            if (left >= right - 4 || PromptIIColFill(ii, W1, left, yA, yB) >= 0.45)
+                break
+            left += 1
+        }
+        Loop 14 {
+            if (right + 1 > cols || PromptIIColFill(ii, W1, right, yA, yB) < 0.55)
+                break
+            right += 1
+        }
+        Loop 14 {
+            if (right <= left + 4 || PromptIIColFill(ii, W1, right - 1, yA, yB) >= 0.45)
+                break
+            right -= 1
+        }
+        x0 := (rx0 + left * step) / bw, x1 := (rx0 + right * step) / bw
+        y0 := (ry0 + cand.r0 * step) / bh, y1 := (ry0 + (cand.r0 + cand.bh) * step) / bh
+        out.Push({x: x0, y: y0, w: x1 - x0, h: y1 - y0, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, fill: cand.fill, mx: ccx, my: ccy, bw: cand.bw, bh: cand.bh, score: cand.score})
+        if (out.Length >= 3)
+            break
+    }
+    return out
+}
+
+PromptIIColFill(ii, W1, col, yA, yB) {
+    s := NumGet(ii, (yB * W1 + col + 1) * 4, "int") - NumGet(ii, (yA * W1 + col + 1) * 4, "int")
+        - NumGet(ii, (yB * W1 + col) * 4, "int") + NumGet(ii, (yA * W1 + col) * 4, "int")
+    return s / Max(1, yB - yA)
+}
+
 WalkToDoughStation() {
     HoldWalkMs(Cfg.forwardKey, Cfg.doughForwardMs)
     HoldWalkMs(Cfg.leftKey, Cfg.doughLeftMs)
-    SleepCheck(150)
+    SleepCheck(300)
+}
+
+WalkSpawnToOven() {
+    ovenFwd := Max(100, Cfg.doughForwardMs + Cfg.cutterForwardMs - Cfg.ovenBackMs + Cfg.ovenForwardMs)
+    ovenDx := Cfg.cutterStepMs + Cfg.ovenStepMs - Cfg.doughLeftMs
+    HoldWalkMs(Cfg.forwardKey, ovenFwd)
+    if (ovenDx > 0)
+        HoldWalkMs(Cfg.rightKey, ovenDx)
+    else if (ovenDx < 0)
+        HoldWalkMs(Cfg.leftKey, -ovenDx)
+    SleepCheck(250)
+}
+
+ResetToOvenForRareCookie(rareHint, &loopsSinceReset) {
+    LogLine("PRIORITY DOUGH: " rareHint " detected before Oven — teleport-resetting to guarantee alignment!")
+    try Webhook.Event("BakerySafety", "Bakery: Priority dough detected", rareHint " dough spotted before Oven — resetting to spawn for guaranteed alignment.", 0x9B59B6, true, 15)
+    Stats.phase := "teleporting"
+    WriteState()
+    TeleportToBakery()
+    SetupCamera()
+    SleepCheck(400)
+    WalkSpawnToOven()
+    loopsSinceReset := 0
+    Stats.phase := "oven"
+    WriteState()
 }
 
 WalkLeftToDoughStation() {
-    totalLeft := Max(100, Cfg.shelfStepMs + Cfg.decorStepMs + Cfg.ovenStepMs + Cfg.cutterStepMs + Cfg.walkBackPadMs)
-    HoldWalkMs(Cfg.backKey, 150)
+    global Stats
+    extraLeft := Stats.HasOwnProp("shelfNudgeMs") ? Stats.shelfNudgeMs : 0
+    Stats.shelfNudgeMs := 0
+    totalLeft := Max(100, Cfg.shelfStepMs + Cfg.decorStepMs + Cfg.ovenStepMs + Cfg.cutterStepMs + Cfg.walkBackPadMs + extraLeft)
+    netFwd := Cfg.cutterForwardMs - Cfg.ovenBackMs + Cfg.ovenForwardMs - Cfg.decorBackMs + Cfg.decorForwardMs + Cfg.shelfForwardMs
+    backClear := 150 + Max(0, netFwd - 95)
+    fwdReturn := Max(80, backClear - Max(0, netFwd - 25))
+    HoldWalkMs(Cfg.backKey, backClear)
     HoldWalkMs(Cfg.leftKey, totalLeft)
-    HoldWalkMs(Cfg.forwardKey, 150)
-    SleepCheck(150)
+    HoldWalkMs(Cfg.forwardKey, fwdReturn)
+    SleepCheck(300)
 }
 
 TurnAround() {
@@ -885,19 +1259,50 @@ CutterPromptState() {
 WaitDecoratingDone() {
     tStart := A_TickCount
     tEnd := tStart + Cfg.decorWaitMs
-    SleepCheck(Min(2200, Cfg.decorWaitMs))
+    retries := 0
+    while (retries < 2) {
+        SleepCheck(Min(500, Cfg.decorWaitMs))
+        if !IsDecoratePromptVisible()
+            break
+        SleepCheck(120)
+        if !IsDecoratePromptVisible()
+            break
+        retries += 1
+        Stats.retries += 1
+        LogLine("Decor: 'Decorate' prompt still visible — retrying E (" retries "/2)...")
+        try Webhook.Event("BakeryRetry", "Bakery: Decor start retry", "Decorate prompt stayed visible — retried E (" retries "/2).", 0xFAA61A, false, 45)
+        TapKey(Cfg.interactKey)
+        tStart := A_TickCount
+        tEnd := tStart + Cfg.decorWaitMs
+    }
+    remInit := Min(2200, Cfg.decorWaitMs) - (A_TickCount - tStart)
+    if (remInit > 0)
+        SleepCheck(remInit)
     while (A_TickCount < tEnd) {
         CheckFlags()
         pct := DecorPromptDarkPct()
         if (pct >= 0.08) {
             if Cfg.trace
                 LogLine(Format("TRACE Decor Take ready at {}ms (dark={:.1f}%)", A_TickCount - tStart, pct * 100))
-            return
+            return true
         }
-        Sleep 40
+        Sleep 80
     }
     if Cfg.trace
         LogLine("TRACE Decor wait hit ceiling (" Cfg.decorWaitMs "ms)")
+    return false
+}
+
+IsDecoratePromptVisible() {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return false
+    try {
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        txt := OcrRectPadded(Round(cx + cw * 0.38), Round(cy + ch * 0.28), Round(cw * 0.26), Round(ch * 0.14), 2.5, 16)
+        return RegExMatch(txt, "i)\bd[e3]c[o0]rat[e3]\b") > 0
+    }
+    return false
 }
 
 DecorPromptDarkPct() {
@@ -957,7 +1362,7 @@ WaitOvenPerfect(timeoutMs := 12000) {
         CheckFlags()
         elapsed := A_TickCount - tStart
         if !zone {
-            zone := FindOvenGreenZone()
+            zone := FindOvenGreenZone(true)
             if (zone && Cfg.trace)
                 LogLine(Format("TRACE Oven zone locked x=({:.4f}..{:.4f}) y=({:.4f}..{:.4f}) cols={}", zone.fx0, zone.fx1, zone.fyS, zone.fyE, zone.cols))
             else if (!zone && retries < 2 && elapsed >= nextRetry) {
@@ -966,14 +1371,15 @@ WaitOvenPerfect(timeoutMs := 12000) {
                 nextRetry := elapsed + 1400
                 LogLine("Oven: baking bar not detected yet — retrying E (" retries "/2)...")
                 try Webhook.Event("BakeryRetry", "Bakery: Oven start retry", "Baking bar not detected — retried E (" retries "/2).", 0xFAA61A, false, 45)
+                AlignStation("Oven", retries = 1)
                 TapKey(Cfg.interactKey)
             }
         } else {
-            hitX := OvenSliderInZone(zone)
+            hitX := OvenSliderInZone(zone, true)
             if (hitX >= 0) {
                 if Cfg.trace
                     LogLine(Format("TRACE Oven slider hit at fx={:.4f} (zone {:.4f}..{:.4f})", hitX, zone.fx0, zone.fx1))
-                return {ok: true, zoneMid: (zone.fx0 + zone.fx1) / 2}
+                return {ok: true, zoneMid: (zone.fx0 + zone.fx1) / 2, zoneY0: zone.fyS, zoneCols: zone.cols}
             }
         }
         if (!mid1 && elapsed >= 1000) {
@@ -983,14 +1389,14 @@ WaitOvenPerfect(timeoutMs := 12000) {
             mid2 := true
             CaptureFrame("st3_oven_mid_2")
         }
-        Sleep 15
+        Sleep 12
     }
     if Cfg.trace
         LogLine("TRACE Oven timeout (zoneLocked=" (zone ? "1" : "0") ")")
-    return {ok: false, zoneMid: zone ? (zone.fx0 + zone.fx1) / 2 : -1}
+    return {ok: false, zoneMid: zone ? (zone.fx0 + zone.fx1) / 2 : -1, zoneY0: zone ? zone.fyS : -1, zoneCols: zone ? zone.cols : 0}
 }
 
-FindOvenGreenZone() {
+FindOvenGreenZone(relaxed := false) {
     hwnd := WinExist(Cfg.window)
     if !hwnd
         return 0
@@ -1003,18 +1409,28 @@ FindOvenGreenZone() {
     }
     if (cw < 200 || ch < 150 || !EnsureGdip())
         return 0
-    rx := Round(cx + cw * 0.25), ry := Round(cy + ch * 0.18)
-    rw := Max(4, Round(cw * 0.42)), rh := Max(4, Round(ch * 0.20))
+    rx := Round(cx + cw * 0.05), ry := Round(cy + ch * 0.105)
+    rw := Max(4, Round(cw * 0.948)), rh := Max(4, Round(ch * (relaxed ? 0.185 : 0.275)))
+    cardX0 := Round(cw * 0.680) - (rx - cx)
+    cardX1 := Round(cw * 0.870) - (rx - cx)
     hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
     pBmp := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
         return 0
     try {
-        minRun := Max(10, Round(ch * 0.032))
+        minRun := relaxed ? Max(20, Round(ch * 0.026)) : Max(10, Round(ch * 0.032))
+        minCols := relaxed ? 6 : 3
+        cands := []
         curStart := -1, curEnd := -1, curSumYS := 0, curSumYE := 0, curCols := 0
-        bestCols := 0, best := 0
         x := 0
         while (x < rw) {
+            if (x >= cardX0 && x <= cardX1) {
+                if (curCols >= minCols)
+                    cands.Push({x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols})
+                curCols := 0
+                x := cardX1 + 2
+                continue
+            }
             run := 0, maxRun := 0, rStart := 0, bYS := 0, bYE := 0
             y := 0
             while (y < rh) {
@@ -1037,26 +1453,33 @@ FindOvenGreenZone() {
                 y += 1
             }
             if (maxRun >= minRun) {
-                if (curCols > 0 && x - curEnd <= 2) {
+                if (curCols > 0 && x - curEnd <= 4) {
                     curEnd := x
                     curCols += 1
                     curSumYS += bYS
                     curSumYE += bYE
                 } else {
-                    if (curCols > bestCols) {
-                        bestCols := curCols
-                        best := {x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols}
-                    }
+                    if (curCols >= minCols)
+                        cands.Push({x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols})
                     curStart := x, curEnd := x, curCols := 1, curSumYS := bYS, curSumYE := bYE
                 }
             }
-            x += 1
+            x += 2
         }
-        if (curCols > bestCols) {
-            bestCols := curCols
-            best := {x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols}
+        if (curCols >= minCols)
+            cands.Push({x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols})
+        bestCols := 0, best := 0
+        maxBorderDy := Max(6, Round(ch * 0.012))
+        sideOff := Max(6, Round(cw * 0.008))
+        for cand in cands {
+            if (cand.cols <= bestCols)
+                continue
+            if (relaxed && !OvenCandHasBarFrame(pBmp, rw, rh, cand, maxBorderDy, sideOff))
+                continue
+            bestCols := cand.cols
+            best := cand
         }
-        if (!best || best.cols < 6)
+        if !best
             return 0
         gx0 := rx + best.x0, gx1 := rx + best.x1
         gyS := ry + best.yS, gyE := ry + best.yE
@@ -1071,20 +1494,59 @@ FindOvenGreenZone() {
     }
 }
 
-OvenSliderInZone(zone) {
+OvenCandHasBarFrame(pBmp, rw, rh, cand, maxBorderDy := 8, sideOff := 8) {
+    midX := (cand.x0 + cand.x1) // 2
+    midY := (cand.yS + cand.yE) // 2
+    topDark := false, botDark := false
+    dy := 1
+    while (dy <= maxBorderDy) {
+        if (!topDark && cand.yS - dy >= 0) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", midX, "int", cand.yS - dy, "uint*", &argb) = 0) {
+                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                if (r <= 110 && g <= 90 && b <= 95 && (r + g + b) <= 230)
+                    topDark := true
+            }
+        }
+        if (!botDark && cand.yE + dy < rh) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", midX, "int", cand.yE + dy, "uint*", &argb) = 0) {
+                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                if (r <= 110 && g <= 90 && b <= 95 && (r + g + b) <= 230)
+                    botDark := true
+            }
+        }
+        if (topDark && botDark)
+            break
+        dy += 1
+    }
+    if (!topDark || !botDark)
+        return false
+    for sx in [cand.x0 - sideOff, cand.x1 + sideOff] {
+        if (sx < 0 || sx >= rw)
+            continue
+        argb := 0
+        if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", sx, "int", midY, "uint*", &argb) = 0) {
+            r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+            if (r >= 210 && g >= 150 && b <= 105)
+                return true
+        }
+    }
+    return false
+}
+
+OvenSliderInZone(zone, relaxed := false) {
     if !EnsureGdip()
         return -1
     rw := Max(2, zone.x1 - zone.x0 + 1)
     rh := Max(4, zone.yE - zone.yS + 1)
-    ; Trigger slightly inside the green box (~20% past left edge) so it lands on "Perfect!"
-    ; instead of pulling early on the "Baked" border.
     startX := Min(rw - 1, Max(0, Round((zone.x1 - zone.x0) * 0.20)))
     hbm := OCR.CreateHBitmap(zone.x0, zone.yS, rw, rh, 0, 1)
     pBmp := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
         return -1
     try {
-        rows := [Min(rh - 1, 2), rh // 2, Max(0, rh - 3)]
+        rows := relaxed ? [0, Min(rh - 1, 1), rh // 2, Max(0, rh - 2), rh - 1] : [Min(rh - 1, 2), rh // 2, Max(0, rh - 3)]
         x := startX
         while (x < rw) {
             hits := 0
@@ -1096,7 +1558,7 @@ OvenSliderInZone(zone) {
                         hits += 1
                 }
             }
-            if (hits >= 2)
+            if (hits >= (relaxed ? 3 : 2))
                 return (zone.x0 + x - zone.cx) / zone.cw
             x += 1
         }
@@ -1106,9 +1568,9 @@ OvenSliderInZone(zone) {
     }
 }
 
-; Uses PresentDelivery.ahk's HighQualityBicubic upscale + white padding margin pipeline
-; (OCR.FromBitmap with pad=20..24) so Windows OCR reads outlined cookie text cleanly at 1024x768+.
 ReadCookieValue() {
+    global LastCookieCardText
+    LastCookieCardText := ""
     hwnd := WinExist(Cfg.window)
     if !hwnd
         return -1
@@ -1117,7 +1579,6 @@ ReadCookieValue() {
         crx := Round(cx + cw * 0.685), cry := Round(cy + ch * 0.115)
         crw := Round(cw * 0.180), crh := Round(ch * 0.235)
 
-        ; 1) Try "Total Value: [coin] N" row first (require label so it never grabs "(x2)" from Perfect)
         rowTxt := OcrRectPadded(Round(cx + cw * 0.680), Round(cy + ch * 0.245), Round(cw * 0.180), Round(ch * 0.095), 2.5, 20)
         v := ParseCookieValue(rowTxt, true)
         if (v >= 0) {
@@ -1126,8 +1587,6 @@ ReadCookieValue() {
             return v
         }
 
-        ; 2) Multi-pass padded bicubic OCR on Current Cookie card & multiplier lines
-        ;    (lines25 spans full 3-line stack y=0.158..0.263 without clipping top/bottom).
         passes := [
             {name: "card25",  x: crx, y: cry, w: crw, h: crh, sc: 2.5, pad: 20},
             {name: "lines25", x: Round(cx + cw * 0.742), y: Round(cy + ch * 0.158), w: Round(cw * 0.122), h: Round(ch * 0.105), sc: 2.5, pad: 24},
@@ -1153,12 +1612,37 @@ ReadCookieValue() {
                 dbg .= p.name "=[" flat "] "
         }
 
-        ; 3) Verify Line 2 (Shape multiplier) with isolated single-line OCR whenever:
-        ;    - best3 came from card35 (which fuses Reindeer "(x40)" into "(x140.)"),
-        ;    - Line 2 looks suspicious (>= 100, missing closing ")", or "(xN.)" artifact), or
-        ;    - multi-line passes failed to get all 3 multipliers.
         lx := Round(cx + cw * 0.742), lw := Round(cw * 0.122)
         if best3 {
+            if (best3.vals[1] < 1000 && IsStarlightDoughText(best3.txt " " allMulti)) {
+                Stats.ocrFixes += 1
+                if Cfg.trace
+                    LogLine(Format("TRACE CookieVal L1_starlight {} -> 1000 [{}]", best3.vals[1], best3.txt))
+                try Webhook.Event("BakeryOcrNote", "Bakery: Starlight x1,000 detected", Format("Used name fallback {} -> 1000 (from '{}').", best3.vals[1], best3.txt), 0x3498DB, false, 30)
+                best3.vals[1] := 1000
+                best3.val := Round(best3.vals[1] * best3.vals[2] * best3.vals[3])
+            } else if (best3.vals[1] <= 1 || (best3.vals[1] < 100 && RegExMatch(best3.txt " " allMulti, "i)[x×*#]\s*[til|]?\s*" best3.vals[1] "\s*[,.'\s]\s*[0oOqQdDa@]{2,3}"))) {
+                isTruncThousands := (best3.vals[1] > 1)
+                l1Check := -1, l1CheckTxt := ""
+                for scTry in [5.0, 4.5, 3.5] {
+                    l1CheckTxt := Trim(RegExReplace(OcrRectPadded(lx, Round(cy + ch * 0.158), lw, Round(ch * 0.036), scTry, 24), "[\r\n]+", " "))
+                    l1Check := ParseSingleLineMultiplier(l1CheckTxt)
+                    if (l1Check >= 1000 || (!isTruncThousands && l1Check > 1) || IsStarlightDoughText(l1CheckTxt))
+                        break
+                }
+                if (IsStarlightDoughText(l1CheckTxt)) {
+                    Stats.ocrFixes += 1
+                    best3.vals[1] := 1000
+                    best3.val := Round(best3.vals[1] * best3.vals[2] * best3.vals[3])
+                } else if (l1Check >= 1000 || (!isTruncThousands && l1Check > 1)) {
+                    Stats.ocrFixes += 1
+                    best3.vals[1] := l1Check
+                    best3.val := Round(best3.vals[1] * best3.vals[2] * best3.vals[3])
+                } else if (isTruncThousands || l1Check <= 0 || RegExMatch(l1CheckTxt, "i)\d\s*[,.]?\s*[0oOqQdDa@]{2,3}")) {
+                    LogLine(Format("SAFETY: Rejecting suspicious L1={} read [{} | L1={}] — treating as unreadable.", best3.vals[1], best3.txt, l1CheckTxt))
+                    return -1
+                }
+            }
             hasMissingCloseParen := RegExMatch(best3.txt, "i)x\s*" best3.vals[2] "(?!\s*[,.'`"~]*\))") > 0
             hasTrailingDotParen := RegExMatch(best3.txt, "i)x\s*\d+\s*[.,']\s*\)") > 0
             hasCard35LeadingOne := (best3.name = "card35" && RegExMatch(best3.txt, "i)x\s*1\d{2}\s*[.,']\s*\)") > 0)
@@ -1172,14 +1656,12 @@ ReadCookieValue() {
                         break
                 }
                 if (l2 > 0 && l2 != best3.vals[2]) {
-                    ; Override on leading-1 hallucination (140 vs 40), closing-paren-as-digit (801 vs 80),
-                    ; missing closing ")", card35 shrinkage, or punctuation junk inside "(xN.)".
-                    ; Never let a noisy fallback read (e.g. "Snowflake 830)" where "(x" blurred to "8")
-                    ; inflate a clean value; upward fixes require a genuinely clipped paren AND explicit "(xN)".
                     isLeadingOne := (best3.vals[2] = 100 + l2)
                     isParenAsDigit := (best3.vals[2] >= 100 && Floor(best3.vals[2] / 10) = l2)
                     hasConfirmedUpFix := (l2 > best3.vals[2] && hasMissingCloseParen && RegExMatch(l2Txt, "i)[x×*#]\s*[til|]?\s*" l2 "\s*[,.'`"~]*\)") > 0)
-                    canFixDown := (l2 < best3.vals[2] && (isLeadingOne || isParenAsDigit || hasMissingCloseParen || best3.name = "card35" || hasTrailingDotParen))
+                    shapeInfo := DetectShapeFromText(best3.txt " " allMulti)
+                    isShapeProtected := (shapeInfo && shapeInfo.val >= 100 && best3.vals[2] = shapeInfo.val)
+                    canFixDown := (!isShapeProtected && l2 < best3.vals[2] && (isLeadingOne || isParenAsDigit || hasMissingCloseParen || best3.name = "card35" || hasTrailingDotParen))
                     if (canFixDown || hasConfirmedUpFix) {
                         Stats.ocrFixes += 1
                         if Cfg.trace
@@ -1191,18 +1673,32 @@ ReadCookieValue() {
                         LogLine(Format("TRACE CookieVal L2_ignore {} -> {} (L2=[{}])", best3.vals[2], l2, l2Txt))
                     }
                 } else if (l2 <= 0 && (hasCard35LeadingOne || (best3.vals[2] >= 100 && Mod(best3.vals[2], 10) = 1 && hasMissingCloseParen))) {
-                    ; e.g. "(x801 Perfect" or card35 "(x140.)" with no confirmation from single-line crop -> refuse bogus read
                     if Cfg.trace
                         LogLine(Format("TRACE CookieVal reject suspect L2={} [{}]", best3.vals[2], best3.txt))
                     return -1
                 }
+            }
+            hiShape := DetectShapeFromText(best3.txt " " allMulti)
+            if (hiShape && hiShape.val >= 100 && best3.vals[2] < hiShape.val) {
+                l2Fix := -1
+                for scTry in [5.0, 4.5, 3.5] {
+                    l2Fix := ParseSingleLineMultiplier(OcrRectPadded(lx, Round(cy + ch * 0.191), lw, Round(ch * 0.037), scTry, 24))
+                    if (l2Fix >= hiShape.val)
+                        break
+                }
+                newL2 := (l2Fix >= hiShape.val) ? l2Fix : hiShape.val
+                Stats.ocrFixes += 1
+                if Cfg.trace
+                    LogLine(Format("TRACE CookieVal shape_upgrade {} {} -> {}{}", hiShape.name, best3.vals[2], newL2, (l2Fix >= hiShape.val) ? " (L2 OCR)" : " (fallback)"))
+                try Webhook.Event("BakeryOcrNote", "Bakery: Rare shape upgraded", Format("{} shape {} -> {} ({}).", hiShape.name, best3.vals[2], newL2, (l2Fix >= hiShape.val) ? "re-check" : "name fallback"), 0x3498DB, false, 30)
+                best3.vals[2] := newL2
+                best3.val := Round(best3.vals[1] * best3.vals[2] * best3.vals[3])
             }
             if Cfg.trace
                 LogLine("TRACE CookieVal " best3.name "_mult3=" best3.val " [" best3.txt "]")
             return best3.val
         }
 
-        ; 4) Isolated 5.0x single-line recovery if multi-line passes missed a line (never fall back to a 2-token product)
         l1Txt := Trim(RegExReplace(OcrRectPadded(lx, Round(cy + ch * 0.158), lw, Round(ch * 0.036), 5.0, 24), "[\r\n]+", " "))
         l2Txt := Trim(RegExReplace(OcrRectPadded(lx, Round(cy + ch * 0.191), lw, Round(ch * 0.037), 5.0, 24), "[\r\n]+", " "))
         l3Txt := Trim(RegExReplace(OcrRectPadded(lx, Round(cy + ch * 0.224), lw, Round(ch * 0.037), 5.0, 24), "[\r\n]+", " "))
@@ -1210,19 +1706,43 @@ ReadCookieValue() {
         l2 := ParseSingleLineMultiplier(l2Txt)
         l3 := ParseSingleLineMultiplier(l3Txt)
         allTxt := allMulti l1Txt " " l2Txt " " l3Txt
-        ; Gingerbread House (x150) shrinks via TextScaled so "(x150)" blurs to '(El")' / "HOU'Q (" at 1024x768,
-        ; while the name reads reliably (distinct from Gingerbread Man).
-        if (l2 <= 0 && IsGingerbreadHouseText(allTxt)) {
-            l2 := 150
+        LastCookieCardText := allTxt
+        if (l1 < 1000 && IsStarlightDoughText(allTxt)) {
+            l1 := 1000
             Stats.ocrFixes += 1
             if Cfg.trace
-                LogLine("TRACE CookieVal shape_fallback: Gingerbread House -> x150")
-            try Webhook.Event("BakeryOcrNote", "Bakery: Gingerbread House detected", "Used name fallback -> x150 multiplier (card text too small for x150 OCR).", 0x3498DB, false, 30)
+                LogLine("TRACE CookieVal dough_fallback: Starlight -> x1000")
+            try Webhook.Event("BakeryOcrNote", "Bakery: Starlight x1,000 detected", "Used name fallback -> x1000 multiplier.", 0x3498DB, false, 30)
         }
-        ; If only L3 (Bake) returned blank on the tight crop, pull it from the multi-line OCR text (e.g. "Perfect (x2)").
+        shapeHit := DetectShapeFromText(l2Txt)
+        if !shapeHit
+            shapeHit := DetectShapeFromText(allTxt)
+        if (shapeHit && (l2 <= 0 || (shapeHit.val >= 100 && l2 < shapeHit.val))) {
+            l2 := shapeHit.val
+            Stats.ocrFixes += 1
+            if Cfg.trace
+                LogLine(Format("TRACE CookieVal shape_fallback: {} -> x{}", shapeHit.name, shapeHit.val))
+            try Webhook.Event("BakeryOcrNote", "Bakery: " shapeHit.name " detected", Format("Used name fallback -> x{} multiplier.", shapeHit.val), 0x3498DB, false, 30)
+        }
         if (l1 > 0 && l2 > 0 && l3 <= 0) {
-            if RegExMatch(allTxt, "i)(?:p[e3]rf[e3]ct?|bak[e3]d|b[uv]rnt)\s*(?:\(|[\s'`"~])?[•·,.'`"~-]?\s*[x×*#]\s*[til|]?\s*(\d+(?:\.\d+)?)", &l3m)
-                l3 := Number(l3m[1])
+            if RegExMatch(allTxt, "i)(?:p[e3]rf[e3]ct?|bak[e3]d|b[uv]rnt|raw)\s*(?:\(|[\s'`"~])?[•·,.'`"~-]?\s*[x×*#]\s*[til|]?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|[\d0oO]+\.\d+|\d+|[1lI|](?=\s*[,.'`"~]*\)))", &l3m)
+                l3 := ParseMultiplierNumber(l3m[1])
+            else if (RegExMatch(allTxt, "i)\bbak[e3]d\b") && !RegExMatch(allTxt, "i)(?:p[e3]rf[e3]c|raw|b[uv]rnt)")) {
+                l3 := 1
+                Stats.ocrFixes += 1
+                if Cfg.trace
+                    LogLine("TRACE CookieVal bake_fallback: Baked -> x1")
+            } else if (RegExMatch(allTxt, "i)\bb[uv]rnt\b") && !RegExMatch(allTxt, "i)(?:p[e3]rf[e3]c|raw|bak[e3]d)")) {
+                l3 := 0.15
+                Stats.ocrFixes += 1
+                if Cfg.trace
+                    LogLine("TRACE CookieVal bake_fallback: Burnt -> x0.15")
+            } else if (!RegExMatch(allTxt, "i)(?:p[e3]rf[e3]c|raw|bak[e3]d)") && IsBurntBakeLine(lx, Round(cy + ch * 0.224), lw, Round(ch * 0.037))) {
+                l3 := 0.15
+                Stats.ocrFixes += 1
+                if Cfg.trace
+                    LogLine("TRACE CookieVal bake_color_fallback: Burnt -> x0.15")
+            }
         }
         if (l1 > 0 && l2 > 0 && l3 > 0) {
             prod := Round(l1 * l2 * l3)
@@ -1244,25 +1764,121 @@ ReadCookieValue() {
     return -1
 }
 
-; HighQualityBicubic upscale + solid white border margin, matching PresentDelivery.ahk's OCR helper.
-OcrRectPadded(rx, ry, rw, rh, scale := 2.5, pad := 20) {
-    if (rw < 4 || rh < 4 || !EnsureGdip())
-        return ""
+IsBurntBakeLine(rx, ry, rw, rh) {
+    if (rw < 8 || rh < 4 || !EnsureGdip())
+        return false
     hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
-    pSrc := 0, pDst := 0, pGfx := 0
-    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pSrc) || !pSrc)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return false
+    try {
+        return IsBurntBakeLineBitmap(pBmp, rw, rh)
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
+IsBurntBakeLineBitmap(pBmp, bw, bh) {
+    rect := Buffer(16, 0), bmd := Buffer(32, 0)
+    NumPut("int", 0, "int", 0, "int", bw, "int", bh, rect)
+    if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd)
+        return false
+    tot := 0, green := 0, red := 0, blue := 0, brown := 0, black := 0
+    try {
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        loop bh {
+            row := scan0 + (A_Index - 1) * stride
+            loop bw {
+                off := row + (A_Index - 1) * 4
+                bC := NumGet(off, 0, "uchar"), gC := NumGet(off, 1, "uchar"), rC := NumGet(off, 2, "uchar")
+                tot += 1
+                if (rC >= 235 && gC >= 220 && bC >= 180)
+                    continue
+                if (gC >= 160 && gC - rC >= 35 && gC - bC >= 35)
+                    green += 1
+                else if (rC >= 180 && rC - gC >= 50)
+                    red += 1
+                else if (bC >= 170 && bC - rC >= 40)
+                    blue += 1
+                else if (rC <= 45 && gC <= 45 && bC <= 45)
+                    black += 1
+                else if (rC >= 55 && rC <= 165 && gC >= 40 && gC <= 145 && bC >= 30 && bC <= 130 && rC >= bC && rC - bC <= 55)
+                    brown += 1
+            }
+        }
+    } finally {
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
+    }
+    return tot > 0 && (green / tot) < 0.02 && (red / tot) < 0.05 && (blue / tot) < 0.02 && (brown / tot) >= 0.055 && (black / tot) >= 0.050
+}
+
+DetectRareDoughHint(text) {
+    s := Trim(RegExReplace(String(text), "[\r\n]+", " "))
+    if (s = "")
         return ""
+    if (IsStarlightDoughText(s) || RegExMatch(s, "i)(?:\(|[\s'`"~])[•·,.'`"~-]?\s*[x×*#]\s*(?:[til|](?=\s*[\d0oO]))?(1[,.\s]?[0oO]{3})(?!\d)"))
+        return "Starlight"
+    if IsEnchantedDoughText(s)
+        return "Enchanted"
+    return ""
+}
+
+ReadCookieDoughHint() {
+    hwnd := WinExist(Cfg.window)
+    if !hwnd
+        return ""
+    try {
+        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        lx := Round(cx + cw * 0.748), ly := Round(cy + ch * 0.153)
+        lw := Round(cw * 0.106), lh := Round(ch * 0.042)
+        sc := Max(5.5, Min(8.0, Round(6560 / Max(400, cw), 1)))
+        txt := Trim(RegExReplace(OcrRectPadded(lx, ly, lw, lh, sc, 24), "[\r\n]+", " "))
+        hint := DetectRareDoughHint(txt)
+        if Cfg.trace && (hint != "")
+            LogLine(Format("TRACE PreOvenHint={} [{}]", hint, txt))
+        return hint
+    }
+    return ""
+}
+
+IsHighValueCardHint(text) {
+    if (DetectRareDoughHint(text) != "")
+        return true
+    sh := DetectShapeFromText(text)
+    return IsObject(sh) && sh.val >= 80
+}
+
+OcrRectPadded(rx, ry, rw, rh, scale := 2.5, pad := 20) {
+    res := OcrRectResult(rx, ry, rw, rh, scale, pad)
+    return IsObject(res) ? res.obj.Text : ""
+}
+
+OcrRectResult(rx, ry, rw, rh, scale := 2.5, pad := 20) {
+    if (rw < 4 || rh < 4 || !EnsureGdip())
+        return 0
+    hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+    return OcrRectResultFromHbm(hbm.ptr, rw, rh, scale, pad)
+}
+
+OcrRectResultFromHbm(hbmPtr, rw, rh, scale := 2.5, pad := 20) {
+    if (!hbmPtr || rw < 4 || rh < 4 || !EnsureGdip())
+        return 0
+    pSrc := 0, pDst := 0, pGfx := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbmPtr, "ptr", 0, "ptr*", &pSrc) || !pSrc)
+        return 0
     try {
         sW := Ceil(rw * scale), sH := Ceil(rh * scale)
         if (DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", sW + pad * 2, "int", sH + pad * 2, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &pDst) || !pDst)
-            return ""
+            return 0
         if (DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", pDst, "ptr*", &pGfx) || !pGfx)
-            return ""
-        DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pGfx, "int", 7) ; HighQualityBicubic
+            return 0
+        DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pGfx, "int", 7)
         DllCall("gdiplus\GdipGraphicsClear", "ptr", pGfx, "uint", 0xFFFFFFFF)
         DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pGfx, "ptr", pSrc, "int", pad, "int", pad, "int", sW, "int", sH, "int", 0, "int", 0, "int", rw, "int", rh, "int", 2, "ptr", 0, "ptr", 0, "ptr", 0)
         DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx), pGfx := 0
-        return OCR.FromBitmap(pDst, {scale: 1}).Text
+        obj := OCR.FromBitmap(pDst, {scale: 1})
+        return {obj: obj, sc: scale, pad: pad}
     } finally {
         if pGfx
             DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx)
@@ -1273,18 +1889,97 @@ OcrRectPadded(rx, ry, rw, rh, scale := 2.5, pad := 20) {
     }
 }
 
+CaptureWindowRectHbm(hwnd, rx0, ry0, rw, rh) {
+    if (!hwnd || rw <= 0 || rh <= 0)
+        return 0
+    hdcWin := DllCall("user32\GetDC", "ptr", 0, "ptr")
+    hdcMem := DllCall("gdi32\CreateCompatibleDC", "ptr", hdcWin, "ptr")
+    hbm := DllCall("gdi32\CreateCompatibleBitmap", "ptr", hdcWin, "int", rw, "int", rh, "ptr")
+    oldObj := DllCall("gdi32\SelectObject", "ptr", hdcMem, "ptr", hbm, "ptr")
+    ok := false
+    try {
+        WinGetPos &wx, &wy, &ww, &wh, "ahk_id " hwnd
+        if (ww > 0 && wh > 0) {
+            hdcFull := DllCall("gdi32\CreateCompatibleDC", "ptr", hdcWin, "ptr")
+            hbmFull := DllCall("gdi32\CreateCompatibleBitmap", "ptr", hdcWin, "int", ww, "int", wh, "ptr")
+            oldFull := DllCall("gdi32\SelectObject", "ptr", hdcFull, "ptr", hbmFull, "ptr")
+            printed := DllCall("user32\PrintWindow", "ptr", hwnd, "ptr", hdcFull, "uint", 2, "int")
+            if printed {
+                DllCall("gdi32\BitBlt", "ptr", hdcMem, "int", 0, "int", 0, "int", rw, "int", rh, "ptr", hdcFull, "int", rx0 - wx, "int", ry0 - wy, "uint", 0x00CC0020)
+                ok := true
+            }
+            DllCall("gdi32\SelectObject", "ptr", hdcFull, "ptr", oldFull, "ptr")
+            DllCall("gdi32\DeleteObject", "ptr", hbmFull)
+            DllCall("gdi32\DeleteDC", "ptr", hdcFull)
+        }
+    } catch {
+        ok := false
+    }
+    DllCall("gdi32\SelectObject", "ptr", hdcMem, "ptr", oldObj, "ptr")
+    DllCall("gdi32\DeleteDC", "ptr", hdcMem)
+    DllCall("user32\ReleaseDC", "ptr", 0, "ptr", hdcWin)
+    if !ok {
+        DllCall("gdi32\DeleteObject", "ptr", hbm)
+        return 0
+    }
+    return hbm
+}
+
 IsGingerbreadHouseText(text) {
     return RegExMatch(String(text), "i)g[il1t'`,.`"]?n[gq0o][e3o•·\?]?[ro]b[ro][e3o0][ao0][od]\s*h[o0][uv][st][e3o0qa]") > 0
 }
 
-; Multiplies "(xN)" tokens (e.g. "Chocolate (x3) Star (x20) Perfect (x2)" -> {val: 120, cnt: 3, vals: [3, 20, 2]}).
-; Allows OCR noise like bullet "(•x25)" and stray letters "(xt40.)".
+DetectShapeFromText(text) {
+    s := String(text)
+    if (IsGingerbreadHouseText(s) || RegExMatch(s, "i)\bh[o0][uv][st][e3o0qa]\b|h[o0][uv]'?[q0o]\s*\("))
+        return {name: "Gingerbread House", val: 150, confirmed: true}
+    if RegExMatch(s, "i)t[uv]t[e3][l1]")
+        return {name: "Tutel", val: 3000, confirmed: true}
+    if RegExMatch(s, "i)\bs[ao]nt[ao]\b")
+        return {name: "Santa", val: 500, confirmed: true}
+    if RegExMatch(s, "i)chr[il1]st?m[ao]s\s*tr[e3]{2}|\btr[e3]{2}\b")
+        return {name: "Christmas Tree", val: 80, confirmed: true}
+    if RegExMatch(s, "i)r[e3][il1]nd[e3]{2}r")
+        return {name: "Reindeer", val: 40, confirmed: true}
+    if RegExMatch(s, "i)sn[o0]w\s*f[l1]ak[e3]")
+        return {name: "Snowflake", val: 30, confirmed: true}
+    if RegExMatch(s, "i)(?<![A-Za-z])st[ao]r(?![A-Za-z])")
+        return {name: "Star", val: 20, confirmed: true}
+    if RegExMatch(s, "i)g[il1t'`,.`"]?n[gq0o][e3o•·\?]?[ro]b[ro][e3o0][ao0][od]\s*m[ao]n")
+        return {name: "Gingerbread Man", val: 15, confirmed: true}
+    if RegExMatch(s, "i)\bc[il1]rc[l1][e3]\b")
+        return {name: "Circle", val: 10, confirmed: true}
+    return 0
+}
+
+IsStarlightDoughText(text) {
+    return RegExMatch(String(text), "i)st[ao]r\s*l[il1!|]g?h?t") > 0
+}
+
+IsEnchantedDoughText(text) {
+    return RegExMatch(String(text), "i)[e3c]nch[aoe3c]n[tl1][e3c][od]") > 0
+}
+
+ParseMultiplierNumber(raw) {
+    s := Trim(String(raw))
+    if RegExMatch(s, "^[lI|]$")
+        return 1
+    if RegExMatch(s, "i)^(?:\d{1,3}[,.\s][0oO]{3}|\d{1,3}\.\d{3})$")
+        s := RegExReplace(RegExReplace(s, "[,.\s]", ""), "i)o", "0")
+    else if RegExMatch(s, "i)^[0oO]+\.\d+$")
+        s := RegExReplace(s, "i)o", "0")
+    else
+        s := StrReplace(StrReplace(s, ",", ""), " ", "")
+    return IsNumber(s) ? Number(s) : -1
+}
+
 ParseCookieMultipliers(text) {
     s := RegExReplace(String(text), "[\r\n]+", " ")
     pos := 1, prod := 1.0, cnt := 0, vals := []
-    while RegExMatch(s, "i)(?:\(|[\s'`"~])[•·,.'`"~-]?\s*[x×*#]\s*[til|]?\s*(\d+(?:\.\d+)?)\s*[,.'`"~]*\)?", &m, pos) {
-        if IsNumber(m[1]) {
-            n := Number(m[1])
+    pat := "i)(?:\(|[\s'`"~])[•·,.'`"~-]?\s*[x×*#]\s*(?:[til|](?=\s*[\d0oO])|[•·,.'`"~-])?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}[,.\s][0oO]{3}(?!\d)|\d{1,3}\.\d{3}(?!\d)|[\d0oO]+\.\d+|\d+|[lI|](?=\s*[,.'`"~]*\)))\s*[,.'`"~]*\)?"
+    while RegExMatch(s, pat, &m, pos) {
+        n := ParseMultiplierNumber(m[1])
+        if (n > 0) {
             prod *= n
             cnt += 1
             vals.Push(n)
@@ -1294,17 +1989,17 @@ ParseCookieMultipliers(text) {
     return {val: cnt >= 2 ? Round(prod) : -1, cnt: cnt, vals: vals}
 }
 
-; Extracts a single multiplier from an isolated 1-line crop (e.g. "Reindeer x40)", "Reindeer (xt40.)", "Reindeer '(40)").
-; Requires an explicit "x" marker or an opening delimiter so OCR fusion like "Snowflake 830)" ("(x" -> "8") is rejected.
 ParseSingleLineMultiplier(text) {
     s := Trim(RegExReplace(String(text), "[\r\n]+", " "))
-    if RegExMatch(s, "i)(?:\(|[\s'`"~])[•·,.'`"~-]?\s*[x×*#]\s*[til|]?\s*(\d+(?:\.\d+)?)\s*[,.'`"~]*\)?", &m) {
-        if IsNumber(m[1])
-            return Number(m[1])
+    if RegExMatch(s, "i)(?:\(|[\s'`"~])[•·,.'`"~-]?\s*[x×*#]\s*(?:[til|](?=\s*[\d0oO])|[•·,.'`"~-])?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}[,.\s][0oO]{3}(?!\d)|\d{1,3}\.\d{3}(?!\d)|[\d0oO]+\.\d+|\d+|[lI|](?=\s*[,.'`"~]*\)))\s*[,.'`"~]*\)?", &m) {
+        n := ParseMultiplierNumber(m[1])
+        if (n > 0)
+            return n
     }
-    if RegExMatch(s, "i)[('`"~\[\{]\s*[•·,.'`"~-]?\s*(\d{1,3}(?:\.\d+)?)\s*[,.'`"~]*\)?\s*$", &m) {
-        if IsNumber(m[1])
-            return Number(m[1])
+    if RegExMatch(s, "i)[('`"~\[\{]\s*[•·,.'`"~-]?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}[,.\s][0oO]{3}(?!\d)|\d{1,3}\.\d{3}(?!\d)|[\d0oO]+\.\d+|\d{1,3}(?:\.\d+)?|[lI|])\s*[,.'`"~]*\)?\s*$", &m) {
+        n := ParseMultiplierNumber(m[1])
+        if (n > 0)
+            return n
     }
     return -1
 }
@@ -1357,69 +2052,332 @@ FormatValue(v) {
 ; Waits for a customer toast ("vip" or "dev").
 ; When maxWaitMs <= 0, waits indefinitely until stopped or target customer enters.
 ; When devOnly = true, ignores VIP Customers and only returns "dev".
-WaitForCustomer(maxWaitMs, devOnly := false, valLabel := "", &skippedOut := 0, waitT0 := 0) {
+WaitForCustomer(maxWaitMs, devOnly := false, valLabel := "", &skippedOut := 0, waitT0 := 0, &roleToastOut := "", &bakeryHwnd := 0) {
     global Stats
+    roleToastOut := ""
+    keepAliveIntervalMs := 600000
+    staleGuardFallbackMs := 720000
+    if (!bakeryHwnd || !WinExist("ahk_id " bakeryHwnd))
+        bakeryHwnd := WinExist(Cfg.window)
     tEnd := maxWaitMs > 0 ? A_TickCount + maxWaitMs : 0
+    boothT0 := A_TickCount
+    lastJumpTick := A_TickCount
+    lastSeenGuardKA := ScriptRunner.LastKeepAliveUtc()
+    prevGuardActive := false
+    drainMinMs := 800
+    drainMaxMs := 3000
+    clearQuietMs := 1000
+    drainDone := false
+    clearSince := 0
+    lastDrainLog := 0
     lastVipSkipLog := 0
     while (tEnd = 0 || A_TickCount < tEnd) {
-        CheckFlags()
-        if !ScriptRunner.IsGuardActive() {
-            role := DetectCustomerToastRole()
-            if (role = "dev")
-                return "dev"
-            if (role = "vip") {
-                if !devOnly
-                    return "vip"
-                if (A_TickCount - lastVipSkipLog > 15000) {
-                    lastVipSkipLog := A_TickCount
-                    skippedOut += 1
-                    Stats.vipsSkipped += 1
-                    el := waitT0 > 0 ? FormatDurSec((A_TickCount - waitT0) // 1000) : "?"
-                    LogLine("VIP Customer ignored (#" skippedOut ") — holding cookie for a Dev Customer (" el " elapsed).")
-                    try Webhook.Event("BakeryVipSkip", "Bakery: VIP skipped (holding for Dev)", Format("Ignored VIP #{} while holding {} for a Dev Customer ({} elapsed, {} total VIPs skipped).", skippedOut, valLabel != "" ? valLabel : "Dev cookie", el, Stats.vipsSkipped), 0x71717A, false, 60)
+        CheckStopPauseFlags()
+        if (!bakeryHwnd || !WinExist("ahk_id " bakeryHwnd))
+            bakeryHwnd := WinExist(Cfg.window)
+        guardActive := ScriptRunner.IsGuardActive()
+        guardRunning := ScriptRunner.IsRunning("session_guard")
+        if (guardActive && !prevGuardActive)
+            LogLine("Session Guard sweep active — continuing covered-window watch for " (devOnly ? "Dev" : "VIP/Dev") " Customer.")
+        else if (!guardActive && prevGuardActive)
+            LogLine("Session Guard sweep finished — continuing " (devOnly ? "Dev" : "VIP/Dev") " wait.")
+        prevGuardActive := guardActive
+
+        kaUtc := ScriptRunner.LastKeepAliveUtc()
+        if (kaUtc > lastSeenGuardKA) {
+            lastSeenGuardKA := kaUtc
+            lastJumpTick := A_TickCount
+        }
+
+        matchedTxt := ""
+        role := DetectCustomerToastRole(&matchedTxt, bakeryHwnd, guardActive)
+        if !drainDone {
+            elapsedBooth := A_TickCount - boothT0
+            if (role != "" && elapsedBooth < drainMaxMs) {
+                clearSince := 0
+                if (A_TickCount - lastDrainLog >= 3000) {
+                    lastDrainLog := A_TickCount
+                    LogLine("Ignoring early/queued " role " toast while draining at booth [" SubStr(matchedTxt, 1, 80) "]...")
                 }
+                Sleep 400
+                continue
+            }
+            if (role = "") {
+                if (clearSince = 0)
+                    clearSince := A_TickCount
+                if ((elapsedBooth >= drainMinMs && (A_TickCount - clearSince >= clearQuietMs)) || elapsedBooth >= drainMaxMs) {
+                    drainDone := true
+                    LogLine("Booth toast drain complete (" (elapsedBooth // 1000) "s) — watching for fresh " (devOnly ? "Dev" : "VIP/Dev") " Customer toast.")
+                }
+                Sleep 400
+                continue
+            }
+            drainDone := true
+            LogLine("Booth toast drain cap reached (" (elapsedBooth // 1000) "s) — arming customer detection.")
+        }
+        if (role = "dev") {
+            if guardActive
+                LogLine("Dev Customer spotted during Session Guard sweep — claiming priority immediately!")
+            roleToastOut := matchedTxt
+            return "dev"
+        }
+        if (role = "vip") {
+            if !devOnly {
+                if guardActive
+                    LogLine("VIP Customer spotted during Session Guard sweep — claiming priority immediately!")
+                roleToastOut := matchedTxt
+                return "vip"
+            }
+            if (A_TickCount - lastVipSkipLog > 15000) {
+                lastVipSkipLog := A_TickCount
+                skippedOut += 1
+                Stats.vipsSkipped += 1
+                el := waitT0 > 0 ? FormatDurSec((A_TickCount - waitT0) // 1000) : "?"
+                LogLine("VIP Customer ignored (#" skippedOut ") — holding cookie for a Dev Customer (" el " elapsed).")
+                try Webhook.Event("BakeryVipSkip", "Bakery: VIP skipped (holding for Dev)", Format("Ignored VIP #{} while holding {} for a Dev Customer ({} elapsed, {} total VIPs skipped).", skippedOut, valLabel != "" ? valLabel : "Dev cookie", el, Stats.vipsSkipped), 0x71717A, false, 60)
             }
         }
-        Sleep 400
+
+        sinceJumpMs := A_TickCount - lastJumpTick
+        if (!guardActive && ((!guardRunning && sinceJumpMs >= keepAliveIntervalMs) || (guardRunning && sinceJumpMs >= staleGuardFallbackMs))) {
+            jumpTxt := ""
+            jumpRole := DoSelfKeepAliveJump(&bakeryHwnd, devOnly, guardRunning, &jumpTxt)
+            lastJumpTick := A_TickCount
+            if (jumpRole = "dev" || (jumpRole = "vip" && !devOnly)) {
+                roleToastOut := jumpTxt
+                return jumpRole
+            }
+        }
+        Sleep 350
     }
     return ""
 }
 
-; Exact in-game messages sit right above the bottom hotbar (~Y 0.74..0.86):
-;   "A VIP Customer has entered your Bakery!" (yellow "VIP Customer")
-;   "A Dev Customer has entered your Bakery!" (purple "Dev Customer")
-; Returns "dev", "vip", or "".
-DetectCustomerToastRole() {
-    hwnd := WinExist(Cfg.window)
+DoSelfKeepAliveJump(&hwnd, devOnly, guardRunning, &roleToastOut := "") {
+    roleToastOut := ""
+    if (!hwnd || !WinExist("ahk_id " hwnd))
+        hwnd := WinExist(Cfg.window)
     if !hwnd
         return ""
+    preTxt := ""
+    preRole := DetectCustomerToastRole(&preTxt, hwnd, false)
+    if (preRole = "dev" || (preRole = "vip" && !devOnly)) {
+        roleToastOut := preTxt
+        return preRole
+    }
+    prevActive := 0
+    try prevActive := WinActive("A")
+    focused := false
     try {
-        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+        if (WinGetMinMax("ahk_id " hwnd) = -1)
+            WinRestore "ahk_id " hwnd
+        WinActivate "ahk_id " hwnd
+        focused := WinWaitActive("ahk_id " hwnd, , 1.5)
+    }
+    if !focused {
+        LogLine("WARNING: Could not focus Bakery window for anti-AFK jump — retrying next cycle.")
+        return ""
+    }
+    Sleep 100
+    postTxt := ""
+    postRole := DetectCustomerToastRole(&postTxt, hwnd, false)
+    if (postRole = "dev" || (postRole = "vip" && !devOnly)) {
+        roleToastOut := postTxt
+        return postRole
+    }
+    try {
+        SendEvent "{Space down}"
+        Sleep 60
+    } finally {
+        SendEvent "{Space up}"
+    }
+    Sleep 120
+    if (prevActive && prevActive != hwnd && WinExist("ahk_id " prevActive))
+        try WinActivate "ahk_id " prevActive
+    LogLine(guardRunning ? "Anti-AFK jump sent (Session Guard running but no sweep in 12m; next in 10m)." : "Anti-AFK jump sent (Session Guard inactive; next in 10m).")
+    return ""
+}
+
+DetectCustomerToastRole(&matchedTxt := "", targetHwnd := 0, forcePrint := false) {
+    static lastTraceTick := 0
+    matchedTxt := ""
+    hwnd := (targetHwnd && WinExist("ahk_id " targetHwnd)) ? targetHwnd : WinExist(Cfg.window)
+    if !hwnd
+        return ""
+    ownedHbm := 0
+    try {
+        if (WinGetMinMax("ahk_id " hwnd) = -1)
+            return ""
+        WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " hwnd
         rx := Round(cx + cw * 0.24), ry := Round(cy + ch * 0.74)
         rw := Round(cw * 0.52), rh := Round(ch * 0.12)
-        toast := OCR.FromRect(rx, ry, rw, rh, {scale: 2.0}).Text
-        role := ClassifyCustomerToast(toast)
-        if (role != "")
-            return role
-        if RegExMatch(toast, "i)(?:customer|baker[yv]|entere?d?|approach|arriv)") {
-            toast2 := OCR.FromRect(rx, ry, rw, rh, {scale: 1.5}).Text
-            role2 := ClassifyCustomerToast(toast2)
-            if (role2 != "")
-                return role2
-            ; Extra padded pass in case purple outlined "Dev" was clipped at low scale
-            toast3 := OcrRectPadded(rx, ry, rw, rh, 2.5, 16)
-            return ClassifyCustomerToast(toast3)
+        if (rw < 8 || rh < 8)
+            return ""
+        hbmPtr := 0
+        screenCap := 0
+        isForeground := (WinActive("A") = hwnd)
+        if (forcePrint || !isForeground) {
+            ownedHbm := CaptureWindowRectHbm(hwnd, rx, ry, rw, rh)
+            hbmPtr := ownedHbm
+            if (!hbmPtr && isForeground) {
+                screenCap := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+                hbmPtr := screenCap.ptr
+            }
+        } else {
+            screenCap := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+            hbmPtr := screenCap.ptr
         }
+        if !hbmPtr
+            return ""
+        res := OcrRectResultFromHbm(hbmPtr, rw, rh, 2.5, 16)
+        toast := IsObject(res) ? res.obj.Text : ""
+        flat := Trim(RegExReplace(toast, "[\r\n]+", " | "))
+        role := ClassifyCustomerToast(toast)
+        if (role = "dev") {
+            acc := CountToastAccentColorsFromHbm(hbmPtr, rw, rh)
+            if (acc.purple >= 12 && acc.yellow < 10) {
+                matchedTxt := flat " [p=" acc.purple "]"
+                return "dev"
+            }
+            devTxt := ""
+            if ConfirmDevCustomerToastFromHbm(hbmPtr, rw, rh, &devTxt, 3.0) {
+                matchedTxt := devTxt
+                return "dev"
+            }
+            LogLine("Ignored unconfirmed dev toast [" flat "] (p=" acc.purple " y=" acc.yellow " confirm=[" devTxt "]).")
+            if (ClassifyCustomerToast(devTxt, true) = "vip") {
+                matchedTxt := devTxt
+                return "vip"
+            }
+            if (ClassifyCustomerToast(toast, true) = "vip") {
+                matchedTxt := flat
+                return "vip"
+            }
+            return ""
+        }
+        if (role = "vip") {
+            matchedTxt := flat
+            return "vip"
+        }
+        hasEntered := RegExMatch(toast, "i)ha[s5]\s*[e3]nt[e3]r[e3]d\s*y[o0][uv]r|ent[e3]r[e3]d\s*y[o0][uv]r\s*(?:[bd]aker)") > 0
+        if hasEntered {
+            acc := CountToastAccentColorsFromHbm(hbmPtr, rw, rh)
+            if (acc.purple >= 15 && acc.yellow < 10) {
+                matchedTxt := flat " [purple-entered p=" acc.purple " y=" acc.yellow "]"
+                return "dev"
+            }
+        }
+        if RegExMatch(toast, "i)(?:customer|cust[o0](?:m|rn)[e3]r|[bd]aker[yv]|entere?d?|approach|arriv)") {
+            devTxt := ""
+            if ConfirmDevCustomerToastFromHbm(hbmPtr, rw, rh, &devTxt, 3.0) {
+                matchedTxt := devTxt
+                return "dev"
+            }
+            if (ClassifyCustomerToast(devTxt, true) = "vip") {
+                matchedTxt := devTxt
+                return "vip"
+            }
+            if (Cfg.trace && A_TickCount - lastTraceTick >= 5000) {
+                lastTraceTick := A_TickCount
+                acc := CountToastAccentColorsFromHbm(hbmPtr, rw, rh)
+                LogLine("TRACE Toast unmatched [" flat "] (3x=[" devTxt "] p=" acc.purple " y=" acc.yellow ")")
+            }
+        }
+    } finally {
+        if ownedHbm
+            DllCall("gdi32\DeleteObject", "ptr", ownedHbm)
     }
     return ""
 }
 
-ClassifyCustomerToast(txt) {
+CountToastAccentColorsFromHbm(hbmPtr, rw, rh) {
+    if (!hbmPtr || rw <= 0 || rh <= 0 || !EnsureGdip())
+        return {purple: 0, yellow: 0}
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbmPtr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return {purple: 0, yellow: 0}
+    purple := 0, yellow := 0
+    try {
+        y := 0
+        while (y < rh) {
+            x := 0
+            while (x < rw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                    if (b >= 170 && r >= 100 && g <= 125 && (b - g) >= 75 && (r - g) >= 35)
+                        purple += 1
+                    else if (r >= 210 && g >= 170 && b <= 100 && (r - b) >= 120 && (g - b) >= 80)
+                        yellow += 1
+                }
+                x += 2
+            }
+            y += 2
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    return {purple: purple, yellow: yellow}
+}
+
+ConfirmDevCustomerToastFromHbm(hbmPtr, rw, rh, &outTxt := "", scale := 3.0) {
+    outTxt := ""
+    res := OcrRectResultFromHbm(hbmPtr, rw, rh, scale, 20)
+    if !IsObject(res)
+        return false
+    outTxt := Trim(RegExReplace(res.obj.Text, "[\r\n]+", " | "))
+    if (ClassifyCustomerToast(res.obj.Text) != "dev")
+        return false
+    for w in res.obj.Words {
+        cleaned := Trim(RegExReplace(w.Text, "^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", ""))
+        if !RegExMatch(cleaned, "i)^[d0][e3c]v$")
+            continue
+        br := w.BoundingRect
+        lx := Max(0, Round((br.x - res.pad) / res.sc) - 2)
+        ly := Max(0, Round((br.y - res.pad) / res.sc) - 2)
+        ww := Max(4, Min(rw - lx, Round(br.w / res.sc) + 4))
+        wh := Max(4, Min(rh - ly, Round(br.h / res.sc) + 4))
+        if RectHasYellowTextFromHbm(hbmPtr, lx, ly, ww, wh)
+            return false
+    }
+    return true
+}
+
+RectHasYellowTextFromHbm(hbmPtr, ox, oy, rw, rh) {
+    if (!hbmPtr || rw <= 0 || rh <= 0 || !EnsureGdip())
+        return false
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbmPtr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return false
+    yellow := 0, tot := 0
+    try {
+        y := 0
+        while (y < rh) {
+            x := 0
+            while (x < rw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", ox + x, "int", oy + y, "uint*", &argb) = 0) {
+                    r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                    if (r >= 210 && g >= 170 && b <= 100 && (r - b) >= 120 && (g - b) >= 80)
+                        yellow += 1
+                    tot += 1
+                }
+                x += 2
+            }
+            y += 2
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    return yellow >= 4 && tot > 0 && (yellow / tot) >= 0.15
+}
+
+ClassifyCustomerToast(txt, skipDev := false) {
     s := RegExReplace(String(txt), "[\r\n]+", " ")
-    hasCtx := RegExMatch(s, "i)(?:customer|baker[yv]|entere?d?|approach|arriv)") > 0
+    hasCtx := RegExMatch(s, "i)(?:customer|cust[o0](?:m|rn)[e3]r|[bd]aker[yv]|entere?d?|approach|arriv)") > 0
     if !hasCtx
         return ""
-    if RegExMatch(s, "i)\bd[e3]v\b")
+    if (!skipDev && RegExMatch(s, "i)\b[d0][e3c]v\s*c[uv]st[o0](?:m|rn)[e3]r\b"))
         return "dev"
     if RegExMatch(s, "i)v[i1l|!I]p")
         return "vip"
@@ -1451,7 +2409,7 @@ HandleLeftoverCookieAtDough() {
         HoldWalkMs(Cfg.rightKey, Max(100, Cfg.cutterStepMs + Cfg.ovenStepMs + Cfg.decorStepMs))
         HoldWalkMs(Cfg.forwardKey, 150)
         SleepCheck(150)
-        HandleHighValueCookie(val, true)
+        HandleHighValueCookie(val, true, true)
         return 1
     }
     if (Cfg.waitForVip && val >= 0 && val >= Cfg.minVipValue) {
@@ -1461,12 +2419,22 @@ HandleLeftoverCookieAtDough() {
         HoldWalkMs(Cfg.rightKey, Max(100, Cfg.cutterStepMs + Cfg.ovenStepMs + Cfg.decorStepMs))
         HoldWalkMs(Cfg.forwardKey, 150)
         SleepCheck(150)
-        HandleHighValueCookie(val, false)
+        HandleHighValueCookie(val, false, true)
         return 1
     }
     if (val < 0) {
         CaptureFrame("leftover_unreadable")
         FlushFrames()
+        if (Cfg.waitForVip || Cfg.waitForDev) {
+            LogLine("SAFETY: Unreadable leftover cookie at Dough — routing to VIP/Dev safety hold instead of dumping on Sell Shelf.")
+            try Webhook.Event("BakerySafety", "Bakery: Unreadable leftover safety hold", "Could not read leftover cookie at Dough — routing to VIP/Dev wait instead of dumping on Sell Shelf.", 0xFAA61A, true, 30)
+            HoldWalkMs(Cfg.backKey, 150)
+            HoldWalkMs(Cfg.rightKey, Max(100, Cfg.cutterStepMs + Cfg.ovenStepMs + Cfg.decorStepMs))
+            HoldWalkMs(Cfg.forwardKey, 150)
+            SleepCheck(150)
+            HandleHighValueCookie(-1, false, true)
+            return 1
+        }
         Stats.phase := "error"
         WriteState()
         LogLine("ERROR: SAFETY STOP — holding a leftover cookie at Dough whose value is unreadable. Refusing to deposit it to Sell Shelf!")
@@ -1856,8 +2824,8 @@ ForceWindowSize(targetW := 800, targetH := 600) {
     Sleep 60
 }
 
-EnsureRobloxFocus() {
-    hwnd := WinExist(Cfg.window)
+EnsureRobloxFocus(preferredHwnd := 0) {
+    hwnd := (preferredHwnd && WinExist("ahk_id " preferredHwnd)) ? preferredHwnd : WinExist(Cfg.window)
     if !hwnd
         throw Error("Roblox window not found.")
     if (WinGetMinMax(hwnd) != 0) {
@@ -1906,16 +2874,30 @@ HoldWalkMs(key, ms) {
 }
 
 HoldKeyMs(key, ms) {
+    static qpf := 0
     if (ms <= 0)
         return
+    if !qpf
+        DllCall("QueryPerformanceFrequency", "int64*", &qpf)
     CheckFlags()
     Held[key] := true
+    DllCall("QueryPerformanceCounter", "int64*", &tNow := 0)
+    tEnd := tNow + Round(ms * qpf / 1000.0)
     SendEvent "{" key " down}"
-    tEnd := A_TickCount + ms
     try {
-        while (A_TickCount < tEnd) {
-            CheckFlags()
-            Sleep 25
+        loop {
+            DllCall("QueryPerformanceCounter", "int64*", &tNow)
+            remMs := (tEnd - tNow) * 1000.0 / qpf
+            if (remMs <= 0)
+                break
+            if (remMs > 20) {
+                CheckFlags()
+                Sleep 1
+            } else if (remMs > 4) {
+                Sleep 1
+            } else {
+                Sleep 0
+            }
         }
     } finally {
         SendEvent "{" key " up}"
@@ -1942,11 +2924,12 @@ SleepCheck(ms) {
     }
 }
 
-CheckFlags() {
+CheckStopPauseFlags() {
     if FileExist(StopFlag)
         throw BakeryStop("stop")
     if FileExist(PauseFlag) {
         ReleaseAllKeys()
+        wasPassive := (Stats.phase = "waiting_vip" || Stats.phase = "waiting_dev")
         ScriptRunner.SetScriptBusy("bakery", false, 0)
         oldPhase := Stats.phase
         Stats.phase := "paused"
@@ -1955,11 +2938,17 @@ CheckFlags() {
             Sleep 100
         if FileExist(StopFlag)
             throw BakeryStop("stop")
-        ScriptRunner.WaitForGuard(30000, () => FileExist(StopFlag) != "")
-        ScriptRunner.SetScriptBusy("bakery", true, 0)
+        if !wasPassive {
+            ScriptRunner.WaitForGuard(30000, () => FileExist(StopFlag) != "")
+            ScriptRunner.SetScriptBusy("bakery", true, 0)
+        }
         Stats.phase := oldPhase
         WriteState()
     }
+}
+
+CheckFlags() {
+    CheckStopPauseFlags()
 }
 
 ; ------------------------------------------------------- config & logging --
@@ -1994,35 +2983,44 @@ LoadBakerySettings() {
         ["autoDisableSeller",     "AutoDisableSeller",     1],
         ["vipWaitMaxSec",         "VipWaitMaxSec",         600],
         ["resetByTeleport",   "ResetByTeleport",   1],
-        ["resetEveryLoops",   "ResetEveryLoops",   6],
+        ["resetEveryLoops",   "ResetEveryLoops",   4],
         ["doughForwardMs",    "DoughForwardMs",    890],
         ["doughLeftMs",       "DoughLeftMs",       740],
-        ["afterDoughMs",      "AfterDoughMs",      350],
+        ["afterDoughMs",      "AfterDoughMs",      600],
         ["cutterStepMs",      "CutterStepMs",      320],
         ["cutterForwardMs",   "CutterForwardMs",   145],
         ["cutterWaitMs",      "CutterWaitMs",      2200],
         ["ovenBackMs",        "OvenBackMs",        185],
         ["ovenStepMs",        "OvenStepMs",        445],
-        ["ovenForwardMs",     "OvenForwardMs",     115],
+        ["ovenForwardMs",     "OvenForwardMs",     165],
         ["ovenTimeoutMs",     "OvenTimeoutMs",     12000],
-        ["afterOvenMs",       "AfterOvenMs",       350],
+        ["afterOvenMs",       "AfterOvenMs",       650],
         ["decorBackMs",       "DecorBackMs",       190],
         ["decorStepMs",       "DecorStepMs",       340],
         ["decorForwardMs",    "DecorForwardMs",    210],
         ["decorWaitMs",       "DecorWaitMs",       3600],
-        ["shelfStepMs",       "ShelfStepMs",       220],
+        ["shelfStepMs",       "ShelfStepMs",       200],
         ["shelfForwardMs",    "ShelfForwardMs",    0],
-        ["afterShelfMs",      "AfterShelfMs",      350],
+        ["afterShelfMs",      "AfterShelfMs",      650],
         ["walkBackPadMs",     "WalkBackPadMs",     0],
         ["baseSpeed",         "BaseSpeed",         55.6],
         ["equipAxe",          "EquipAxe",          1],
         ["turn180Ms",         "Turn180Ms",         1500],
         ["toHelpersMs",       "ToHelpersMs",       900],
-        ["toHelpersBackMs",       "ToHelpersBackMs",       800],
+        ["toHelpersBackMs",       "ToHelpersBackMs",       980],
         ["toHelpersRightMs",      "ToHelpersRightMs",      980],
         ["benchToCounterLeftMs",  "BenchToCounterLeftMs",  260],
         ["benchToCounterMs",      "BenchToCounterMs",      420],
-        ["benchToCounterRightMs", "BenchToCounterRightMs", 160]
+        ["benchToCounterRightMs", "BenchToCounterRightMs", 160],
+        ["alignEnabled",      "AlignEnabled",      1],
+        ["alignDoughX",       "AlignDoughX",       0.312],
+        ["alignDoughY",       "AlignDoughY",       0.382],
+        ["alignCutterX",      "AlignCutterX",      0.387],
+        ["alignCutterY",      "AlignCutterY",      0.499],
+        ["alignOvenX",        "AlignOvenX",        0.446],
+        ["alignOvenY",        "AlignOvenY",        0.421],
+        ["alignDecorX",       "AlignDecorX",       0.490],
+        ["alignDecorY",       "AlignDecorY",       0.353]
     ]
     c := {}
     for d in defs {

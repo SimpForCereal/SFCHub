@@ -31,6 +31,26 @@ class Updater {
         return Trim(IniRead(IniPath(), "updates", "SkipVersion", ""))
     }
 
+    ; Uses InstalledVersion from settings.ini when a GitHub release was installed without bumping APP_VERSION
+    ; inside App.ahk, so users never get stuck in an infinite update loop. Switches back automatically the
+    ; moment a newer App.ahk ships with a changed APP_VERSION.
+    static CurrentVersion() {
+        instVer := Trim(IniRead(IniPath(), "updates", "InstalledVersion", ""))
+        instBase := Trim(IniRead(IniPath(), "updates", "InstalledForAppVer", ""))
+        if (instVer != "" && instBase = APP_VERSION && this.CompareVersions(instVer, APP_VERSION) > 0)
+            return instVer
+        return APP_VERSION
+    }
+
+    static ReadAppVersionFromFile(path) {
+        try {
+            txt := FileRead(path, "UTF-8")
+            if RegExMatch(txt, 'global\s+APP_VERSION\s*:=\s*"([^"]+)"', &m)
+                return Trim(m[1])
+        }
+        return ""
+    }
+
     ; ---------- public entry points ----------
 
     ; manual = false for silent startup check, true when user clicks "Check updates"
@@ -58,17 +78,18 @@ class Updater {
                     LogLine("UPDATE: " info.error)
                 return
             }
-            cmp := this.CompareVersions(info.version, APP_VERSION)
+            curVer := this.CurrentVersion()
+            cmp := this.CompareVersions(info.version, curVer)
             if (cmp <= 0) {
                 if manual
-                    this.Notice("Up to Date", "You are already on the latest version (v" APP_VERSION ").")
+                    this.Notice("Up to Date", "You are already on the latest version (v" curVer ").")
                 return
             }
             if (!manual && this.CompareVersions(info.version, this.SkippedVersion()) = 0)
                 return
             if (!manual && IsSet(St) && St.HasOwnProp("busy") && St.busy)
                 return
-            LogLine("UPDATE: New version available (v" APP_VERSION " -> v" info.version ").")
+            LogLine("UPDATE: New version available (v" curVer " -> v" info.version ").")
             this.ShowPrompt(info)
         } catch Error as e {
             if manual
@@ -172,6 +193,11 @@ class Updater {
 
             LogLine("UPDATE: Installing v" info.version " (keeping settings.ini & logs)...")
             this.CopyUpdateTree(srcRoot, A_ScriptDir)
+            newAppVer := this.ReadAppVersionFromFile(A_ScriptDir "\App.ahk")
+            if (newAppVer = "")
+                newAppVer := APP_VERSION
+            IniWrite info.version, IniPath(), "updates", "InstalledVersion"
+            IniWrite newAppVer, IniPath(), "updates", "InstalledForAppVer"
             IniDeleteSafe(IniPath(), "updates", "SkipVersion")
             LogLine("UPDATE: Updated to v" info.version ". Restarting...")
             try DirDelete workDir, true
@@ -255,11 +281,12 @@ class Updater {
     ; ---------- dialogs (dark monochrome theme) ----------
 
     static ShowPlaceholderNotice() {
-        this.ShowDialog("Update Check", "Update repo not configured yet", "Current version: v" APP_VERSION "`nSet Updater.Repo in lib\updater\Updater.ahk once your release repo exists.", this.PlaceholderChangelog, false)
+        this.ShowDialog("Update Check", "Update repo not configured yet", "Current version: v" this.CurrentVersion() "`nSet Updater.Repo in lib\updater\Updater.ahk once your release repo exists.", this.PlaceholderChangelog, false)
     }
 
     static ShowPrompt(info) {
-        this.ShowDialog("Update Available", "New version available: v" info.version, "Current version: v" APP_VERSION "  ->  Latest: v" info.version, info.notes, true, info)
+        curVer := this.CurrentVersion()
+        this.ShowDialog("Update Available", "New version available: v" info.version, "Current version: v" curVer "  ->  Latest: v" info.version, info.notes, true, info)
     }
 
     static ShowDialog(title, heading, subtext, notes, canUpdate, info := 0) {

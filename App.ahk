@@ -26,7 +26,7 @@ DllCall("Winmm\timeBeginPeriod", "UInt", 1)
 #Include %A_ScriptDir%\lib\webhook\Webhook.ahk
 #Include %A_ScriptDir%\lib\updater\Updater.ahk
 
-global APP_VERSION := "1.1.0"
+global APP_VERSION := "1.1.1"
 
 global Cfg := {}
 global Data := {}

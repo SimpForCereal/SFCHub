@@ -141,7 +141,7 @@ InitGui() {
     g.SetFont("s7 Norm c52525B", "Segoe UI")
     g.Add("Text", "x16 y618 w124 h14 Background0D0D10", "OCR auto-clean: 8h")
     g.SetFont("s7 Norm c3F3F46", "Segoe UI")
-    g.Add("Text", "x16 y634 w124 h14 Background0D0D10", "v" APP_VERSION "  ·  Present Delivery")
+    g.Add("Text", "x16 y634 w124 h14 Background0D0D10", "v" Updater.CurrentVersion() "  ·  Present Delivery")
 
     ; --- Page: Present Delivery ---
     pd := Ui.pagePd
