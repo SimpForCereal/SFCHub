@@ -12,7 +12,7 @@ PD_Init() {
     Cfg := LoadSettings()
     Data := BuildMapData()
     Net := BuildNetwork()
-    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map()}
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map()}
     PruneFailedOcrDirs()
     SetTimer PruneFailedOcrDirs, 900000
 }
@@ -857,6 +857,7 @@ Delivered(house) {
     Nap(80)
     ; Fast row-count path when the scroll header and bottom border are clearly visible (prevRaw >= 2)
     prevRaw := St.lastRawHouses
+    toastConfirmed := false
     if (prevRaw >= 2) {
         Loop 3 {
             cnt := CountListRows(&sawTitle, &sawBorder)
@@ -867,25 +868,100 @@ Delivered(house) {
                 cnt2 := CountListRows(&st2, &sb2)
                 if (st2 && sb2 && cnt2 = prevRaw - 1) {
                     St.lastRawHouses := cnt2
+                    St.rawCountExact := true
                     return true
                 }
                 break
             }
             if (A_Index < 3)
                 Nap(110)
-            else
-                return false
+            else {
+                ; Before declaring a miss, check the bottom "Delivered ... to House #X!" toast
+                ; and never trust a stale fallback prevRaw without re-checking the list via OCR.
+                toastConfirmed := ReadDeliveredToast(house)
+                if (!toastConfirmed && St.rawCountExact)
+                    return false
+            }
         }
     }
-    ; Fallback to full OCR confirmation when row count is ambiguous or prevRaw <= 1
+    ; Fallback to full OCR confirmation when row count is ambiguous, stale, or toast matched
     if CheckHouseStillOnList(house)
         return false
     Nap(40)
     if CheckHouseStillOnList(house)
         return false
-    if (St.lastRawHouses > 0)
+    cntAfter := CountListRows(&stA, &sbA)
+    if (stA && sbA && cntAfter >= 0) {
+        St.lastRawHouses := cntAfter
+        St.rawCountExact := true
+    } else if (St.lastRawHouses > 0) {
         St.lastRawHouses -= 1
+    }
+    if (Cfg.trace && toastConfirmed)
+        LogLine("TRACE House #" house " confirmed via delivered toast + list OCR (rows=" St.lastRawHouses ")")
     return true
+}
+
+; Reads the bottom-center "Delivered <n> Gift(s) to House #<house>!" toast by masking
+; pure-white and gold text pixels to crisp black-on-white for Windows OCR.
+ReadDeliveredToast(house) {
+    if !EnsureGdip()
+        return false
+    r := GameRect()
+    rx0 := Round(r.x + r.w * 0.31), ry0 := Round(r.y + r.h * 0.75)
+    w := Round(r.w * 0.38), h := Round(r.h * 0.11)
+    if (w < 20 || h < 10)
+        return false
+    hbm := OCR.CreateHBitmap(rx0, ry0, w, h, 0, 1)
+    pSrc := 0, pDst := 0, pGfx := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pSrc) || !pSrc)
+        return false
+    try {
+        rect := Buffer(16, 0), bmd := Buffer(32, 0)
+        NumPut("int", 0, "int", 0, "int", w, "int", h, rect)
+        if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pSrc, "ptr", rect, "uint", 3, "int", 0x26200A, "ptr", bmd)
+            return false
+        try {
+            stride := NumGet(bmd, 8, "int")
+            scan0 := NumGet(bmd, 16, "ptr")
+            loop h {
+                row := scan0 + (A_Index - 1) * stride
+                x := 0
+                while (x < w) {
+                    off := row + x * 4
+                    bC := NumGet(off, 0, "uchar"), gC := NumGet(off, 1, "uchar"), rC := NumGet(off, 2, "uchar")
+                    isWhite := (rC >= 240 && gC >= 240 && bC >= 240)
+                    isGold := (rC >= 220 && gC >= 170 && bC <= 95)
+                    NumPut("uint", (isWhite || isGold) ? 0xFF000000 : 0xFFFFFFFF, off)
+                    x += 1
+                }
+            }
+        } finally {
+            DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pSrc, "ptr", bmd)
+        }
+        pad := 16, scale := 2
+        sW := Ceil(w * scale), sH := Ceil(h * scale)
+        if (DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", sW + pad * 2, "int", sH + pad * 2, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &pDst) || !pDst)
+            return false
+        if (DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", pDst, "ptr*", &pGfx) || !pGfx)
+            return false
+        DllCall("gdiplus\GdipSetInterpolationMode", "ptr", pGfx, "int", 7)
+        DllCall("gdiplus\GdipGraphicsClear", "ptr", pGfx, "uint", 0xFFFFFFFF)
+        DllCall("gdiplus\GdipDrawImageRectRectI", "ptr", pGfx, "ptr", pSrc, "int", pad, "int", pad, "int", sW, "int", sH, "int", 0, "int", 0, "int", w, "int", h, "int", 2, "ptr", 0, "ptr", 0, "ptr", 0)
+        DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx), pGfx := 0
+        txt := OCR.FromBitmap(pDst, {scale: 1}).Text
+        matched := RegExMatch(txt, "i)[do0][e3c]l[i1l]v.{0,4}d.{0,26}(?:h[o0e9]u[s5][e3c]|#)\s*#?\s*(\d{1,2})\b", &m) && Integer(m[1]) = house
+        if (Cfg.trace && txt != "")
+            LogLine("TRACE DeliveredToast #" house " match=" (matched ? 1 : 0) " [" StrReplace(txt, "`n", " | ") "]")
+        return matched
+    } finally {
+        if pGfx
+            DllCall("gdiplus\GdipDeleteGraphics", "ptr", pGfx)
+        if pDst
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pDst)
+        if pSrc
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pSrc)
+    }
 }
 
 CountListRows(&sawTitle := false, &sawBorder := false) {
@@ -893,8 +969,8 @@ CountListRows(&sawTitle := false, &sawBorder := false) {
     if !EnsureGdip()
         return -1
     r := GameRect()
-    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.195)
-    bw := Round(r.w * 0.114), bh := Round(r.h * 0.190)
+    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.145)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.235)
     hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
     pBox := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
@@ -1426,7 +1502,7 @@ GameRect() {
     return {x: x, y: y, w: w, h: h}
 }
 
-ForceWindowSize(targetW := 800, targetH := 600) {
+ForceWindowSize(targetW := 1024, targetH := 768) {
     hwnd := WinExist(Cfg.window)
     if !hwnd
         return
@@ -1463,14 +1539,14 @@ FocusGame() {
         throw Error("Roblox window not found.")
     if WinActive(Cfg.window) {
         WinGetClientPos &cx, &cy, &cw, &ch, hwnd
-        if (cw = 800 && ch = 600)
+        if (cw = Cfg.windowW && ch = Cfg.windowH)
             return
     }
     WinActivate Cfg.window
     if !WinWaitActive(Cfg.window, , 3)
         throw Error("Could not focus Roblox.")
     Sleep 100
-    ForceWindowSize(800, 600)
+    ForceWindowSize(Cfg.windowW, Cfg.windowH)
     Sleep 50
 }
 
@@ -1690,11 +1766,11 @@ ParseListResult(result, allowBare := false) {
 }
 
 ListScanSpecs() => [
-    [0.874, 0.215, 0.114, 0.170, 0.694, 0, 1.35, 7],
-    [0.874, 0.215, 0.114, 0.170, 1.389, 0, 1.00, 7],
-    [0.874, 0.265, 0.114, 0.120, 0.694, 0, 1.35, 7],
-    [0.874, 0.215, 0.114, 0.170, 0.833, 120, 1.00, 7],
-    [0.874, 0.215, 0.114, 0.170, 1.111, 1150, 1.00, 7]
+    [0.874, 0.175, 0.114, 0.205, 0.694, 0, 1.35, 7],
+    [0.874, 0.175, 0.114, 0.205, 1.389, 0, 1.00, 7],
+    [0.874, 0.245, 0.114, 0.135, 0.694, 0, 1.35, 7],
+    [0.874, 0.175, 0.114, 0.205, 0.833, 120, 1.00, 7],
+    [0.874, 0.175, 0.114, 0.205, 1.111, 1150, 1.00, 7]
 ]
 
 SampleInk(grid, h, w, fy, fx) {
@@ -2115,8 +2191,8 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
     if !EnsureGdip()
         return 0
     r := GameRect()
-    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.195)
-    bw := Round(r.w * 0.114), bh := Round(r.h * 0.190)
+    bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.145)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.235)
     hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
     pBox := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
@@ -2182,11 +2258,14 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
         if (inBand && bh - rStart >= 4)
             bands.Push([rStart, bh - 1])
         baseScale := 4 * 1080 / r.h
+        rowInfo := []
+        earlyStop := false
         for rowIdx, b in bands {
             fyBand := (by0 - r.y + Max(0, b[1] - 1)) / r.h
             fhBand := (b[2] - b[1] + 3) / r.h
             matched := false
-            votes := Map(), voteClasses := Map(), smoothVotes := Map(), hashVotes := Map(), unsplitVotes := Map(), strongVotes := Map(), firstIdx := Map(), bestQty := Map(), rowTexts := []
+            info := {rowIdx: rowIdx, b: b, house: 0, qty: 1, hasHash: false, voteCount: 0, modeCount: 0, via: "miss", votes: Map(), voteClasses: Map(), smoothVotes: Map(), hashVotes: Map(), unsplitVotes: Map(), strongVotes: Map(), firstIdx: Map(), bestQty: Map(), rowTexts: []}
+            votes := info.votes, voteClasses := info.voteClasses, smoothVotes := info.smoothVotes, hashVotes := info.hashVotes, unsplitVotes := info.unsplitVotes, strongVotes := info.strongVotes, firstIdx := info.firstIdx, bestQty := info.bestQty, rowTexts := info.rowTexts
             passes := [[1150, 1.250, 0, 7], [0, 1.250, 0, 7], [0, 1.250, 3, 7], [120, 0.833, 0, 7], [1150, 1.111, 0, 7], [0, 1.111, 3, 7], [120, 0.833, 3, 7], [1150, 1.250, 3, 7], [1115, 1.000, 3, 7], [1115, 0.833, 3, 7], [105, 0.556, 3, 7], [85, 0.833, 3, 5]]
             for pass in passes {
                 pIdx := A_Index
@@ -2266,24 +2345,25 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                     LogLine("TRACE row " rowIdx ": #" winH " had a '#" (winH * 10 + 7) "' read in another pass - using #" (winH * 10 + 7))
                     bestQty[winH * 10 + 7] := Max(bestQty[winH * 10 + 7], bestQty[winH])
                     winH := winH * 10 + 7
+                    winV := votes[winH], winHasH := 1, winC := voteClasses[winH].Count
                 }
                 if (Mod(winH, 10) != 4 && (winC = 1 || !hashVotes.Has(winH)) && (h4 := MatchHouseEndsIn4(pBox, b[1], b[2], bw))) {
                     q4 := Max(bestQty[winH], ExtractOcrQty(rowTexts))
-                    list[h4] := q4
+                    info.house := h4, info.qty := q4, info.hasHash := hashVotes.Has(h4), info.voteCount := votes.Has(h4) ? votes[h4] : 0, info.modeCount := voteClasses.Has(h4) ? voteClasses[h4].Count : 0, info.via := "g4"
                     if (Cfg.trace || Cfg.traceOcrFail)
                         traceLog .= " [R" rowIdx "g4:#" h4 (q4 > 1 ? "x" q4 : "") "]"
                 } else if ((winH = 3 || winH = 13 || winH = 23 || winH = 33) && MatchTrailing8As3(pBox, b[1], b[2], bw)) {
-                    list[winH + 5] := bestQty[winH]
+                    info.house := winH + 5, info.qty := bestQty[winH], info.hasHash := (winHasH = 1), info.voteCount := winV, info.modeCount := winC, info.via := "g8"
                     if (Cfg.trace || Cfg.traceOcrFail)
                         traceLog .= " [R" rowIdx "g8:#" (winH + 5) "]"
                 } else {
-                    list[winH] := bestQty[winH]
+                    info.house := winH, info.qty := bestQty[winH], info.hasHash := (winHasH = 1), info.voteCount := winV, info.modeCount := winC, info.via := "ocr"
                 }
                 matched := true
             }
             if (!matched && (h4 := MatchHouseEndsIn4(pBox, b[1], b[2], bw))) {
                 q4 := ExtractOcrQty(rowTexts)
-                list[h4] := q4
+                info.house := h4, info.qty := q4, info.via := "g4"
                 matched := true
                 if (Cfg.trace || Cfg.traceOcrFail)
                     traceLog .= " [R" rowIdx "g4:#" h4 (q4 > 1 ? "x" q4 : "") "]"
@@ -2335,6 +2415,7 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                     }
                 }
                 if (nVotes.Count > 0) {
+                    info.votes := nVotes, info.voteClasses := nClasses, info.smoothVotes := nSmooth, info.hashVotes := nHash, info.unsplitVotes := nUnsplit, info.strongVotes := nSmooth, info.firstIdx := nFirst, info.bestQty := nQty
                     winH := 0, winV := -1, winHasH := -1, winC := -1, winS := -1, winU := -1, winF := 999
                     for k, vc in nVotes {
                         hh := nHash.Has(k) ? 1 : 0
@@ -2359,23 +2440,255 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                             winH := k, winV := vc, winHasH := hh, winC := cc, winS := sv, winU := uv, winF := fi
                     }
                     if ((winH = 3 || winH = 13 || winH = 23 || winH = 33) && MatchTrailing8As3(pBox, b[1], b[2], bw)) {
-                        list[winH + 5] := nQty[winH]
+                        info.house := winH + 5, info.qty := nQty[winH], info.hasHash := (winHasH = 1), info.voteCount := winV, info.modeCount := winC, info.via := "ng8"
                         if (Cfg.trace || Cfg.traceOcrFail)
                             traceLog .= " [R" rowIdx "ng8:#" (winH + 5) "]"
                     } else {
-                        list[winH] := nQty[winH]
+                        info.house := winH, info.qty := nQty[winH], info.hasHash := (winHasH = 1), info.voteCount := winV, info.modeCount := winC, info.via := "ocr"
                     }
                 } else if (Cfg.trace || Cfg.traceOcrFail) {
                     traceLog .= " [R" rowIdx "miss:y" b[1] ".." b[2] "]"
                 }
             }
-            if (stopAtHouse > 0 && list.Has(stopAtHouse))
+            rowInfo.Push(info)
+            if (stopAtHouse > 0 && info.house = stopAtHouse) {
+                earlyStop := true
                 break
+            }
+        }
+        if (!earlyStop && rowInfo.Length >= 2)
+            ResolveSortedListRows(rowInfo, pBox, bw, &traceLog)
+        list.Clear()
+        for info in rowInfo {
+            if (info.house > 0)
+                list[info.house] := list.Has(info.house) ? Max(list[info.house], info.qty) : info.qty
         }
     } finally {
         DllCall("gdiplus\GdipDisposeImage", "ptr", pBox)
     }
     return bands.Length
+}
+
+RowAnchorWeight(info) {
+    if (info.house <= 0)
+        return 0
+    if (info.via = "g4")
+        return 6 + (info.votes.Has(info.house) ? Min(info.voteCount, 3) : 0)
+    if (info.via = "g8" || info.via = "ng8")
+        return 6
+    return (info.hasHash ? 5 : 0) + info.modeCount * 3 + Min(info.voteCount, 4)
+}
+
+IsStrongAnchor(info) {
+    return (info.via = "g4" || info.via = "g8" || info.via = "ng8" || info.hasHash || info.modeCount >= 2)
+}
+
+ExtractHouseTokenForRevote(rawText) {
+    txt := Trim(RegExReplace(rawText, "[\r\n]+", " "))
+    if (txt = "")
+        return ""
+    clean := RegExReplace(txt, "i)[\(\[\{].*$|(?<!#)(?:^|\s)[Ilitf1|(\x{2018}\x{201C}]?[x\x{00D7}*]\s*[0-9IlOSBiszZ]+[\)\]\}]?.*$|(?<=[0-9IlOSBiszZqQ])[rftx\x{00D7}*][x\x{00D7}*]?[0-9IlOSBiszZ]+.*$|(?<=[0-9]{2})[A-Za-z]+\)\s*$", "")
+    clean := RegExReplace(clean, "(#\s*[0-9A-Za-z])['\x{2018}\x{2019}\x{60}]([0-9A-Za-z])", "$1$2")
+    clean := RegExReplace(clean, "i)(#\s*[1-3])\s+([0-9])", "$1$2")
+    tok := ""
+    if RegExMatch(clean, "#\s*([0-9A-Za-z]{1,3})\s*$", &m)
+        tok := m[1]
+    else if RegExMatch(clean, "i)H[^0-9#\s]{3,5}\s+([0-9A-Za-z]{1,3})\s*$", &m)
+        tok := m[1]
+    else
+        return ""
+    ; Reject lone I/l/i/| artifacts (commonly misread '#' or clipped vertical strokes, never a standalone house digit)
+    if RegExMatch(tok, "^[Il|i]+$")
+        return ""
+    tok := StrReplace(StrReplace(OcrDigits(tok), "q", "4", true), "Q", "4", true)
+    if (StrLen(tok) = 3) {
+        if RegExMatch(tok, "^[04789][0-9]{2}$")
+            tok := SubStr(tok, 2)
+        else if RegExMatch(tok, "^[1-3]14$")
+            tok := SubStr(tok, 1, 1) "4"
+        else
+            return ""
+    }
+    if !RegExMatch(tok, "[0-9]")
+        return ""
+    return tok
+}
+
+ScoreTokenAgainstHouse(tok, house) {
+    hs := String(house)
+    if (tok = hs)
+        return 5
+    if (StrLen(hs) = 2) {
+        if (StrLen(tok) = 2) {
+            pts := 0
+            if (SubStr(tok, 2, 1) = SubStr(hs, 2, 1))
+                pts += 2
+            if (SubStr(tok, 1, 1) = SubStr(hs, 1, 1))
+                pts += 2
+            return pts
+        }
+        if (StrLen(tok) = 1) {
+            ; A lone "1" often comes from a clipped "#" or tens digit "1_"; never let it uniquely pick #11.
+            if (tok = "1")
+                return (SubStr(hs, 1, 1) = "1" || SubStr(hs, 2, 1) = "1") ? 1 : 0
+            if (tok = SubStr(hs, 2, 1))
+                return 2
+            if (tok = SubStr(hs, 1, 1))
+                return 1
+        }
+    } else if (StrLen(hs) = 1 && StrLen(tok) = 2 && SubStr(tok, 2, 1) = hs) {
+        return 1
+    }
+    return 0
+}
+
+RevoteHouseInRange(info, rowLo, rowHi, pBox, bw, leftStrong, rightStrong) {
+    scores := Map()
+    onlyH := 0
+    h := rowLo
+    while (h <= rowHi) {
+        if Data.houses.Has(h) {
+            scores[h] := 0
+            onlyH := h
+        }
+        h += 1
+    }
+    if (scores.Count = 0)
+        return {house: 0, score: 0, second: 0, via: "none"}
+    for cand, _ in scores {
+        if info.votes.Has(cand) {
+            scores[cand] += info.votes[cand] * 3
+                + (info.hashVotes.Has(cand) ? 4 : 0)
+                + (info.voteClasses.Has(cand) && info.voteClasses[cand].Count >= 2 ? 2 : 0)
+        }
+    }
+    for rawText in info.rowTexts {
+        tok := ExtractHouseTokenForRevote(rawText)
+        if (tok = "")
+            continue
+        for cand, _ in scores
+            scores[cand] += ScoreTokenAgainstHouse(tok, cand)
+    }
+    hasCand4 := false
+    for cand, _ in scores {
+        if (Mod(cand, 10) = 4) {
+            hasCand4 := true
+            break
+        }
+    }
+    if (hasCand4 && pBox && (h4 := MatchHouseEndsIn4(pBox, info.b[1], info.b[2], bw)) && scores.Has(h4))
+        scores[h4] += 6
+    bestH := 0, bestS := -1, secS := -1
+    for cand, sc in scores {
+        if (sc > bestS)
+            secS := bestS, bestH := cand, bestS := sc
+        else if (sc > secS)
+            secS := sc
+    }
+    if (secS < 0)
+        secS := 0
+    if (bestS > 0 && bestS > secS)
+        return {house: bestH, score: bestS, second: secS, via: "revote"}
+    if (scores.Count = 1 && leftStrong && rightStrong)
+        return {house: onlyH, score: 0, second: 0, via: "gap1"}
+    return {house: 0, score: bestS, second: secS, via: "ambig"}
+}
+
+; Delivery List rows are always strictly ascending (lowest -> highest house #).
+; Keep the highest-confidence strictly increasing subsequence as anchors and
+; revote any out-of-order or missed row purely within its valid neighbor bounds.
+ResolveSortedListRows(rowInfo, pBox, bw, &traceLog) {
+    n := rowInfo.Length
+    if (n < 2)
+        return
+    dp := [], prev := []
+    dp.Length := n, prev.Length := n
+    bestEnd := 0, bestW := 0
+    loop n {
+        i := A_Index
+        dp[i] := 0, prev[i] := 0
+        hi := rowInfo[i].house
+        if (hi <= 0)
+            continue
+        wi := RowAnchorWeight(rowInfo[i])
+        dp[i] := wi
+        j := 1
+        while (j < i) {
+            hj := rowInfo[j].house
+            if (hj > 0 && hj < hi && dp[j] + wi > dp[i])
+                dp[i] := dp[j] + wi, prev[i] := j
+            j += 1
+        }
+        if (dp[i] > bestW)
+            bestW := dp[i], bestEnd := i
+    }
+    if (bestEnd = 0)
+        return
+    isAnchor := Map()
+    cur := bestEnd
+    while (cur > 0) {
+        isAnchor[cur] := true
+        cur := prev[cur]
+    }
+    if (isAnchor.Count = n)
+        return
+    if (isAnchor.Count = 1 && !IsStrongAnchor(rowInfo[bestEnd]))
+        return
+    maxHouse := 0
+    for h, _ in Data.houses {
+        if (h > maxHouse)
+            maxHouse := h
+    }
+    idx := 1
+    while (idx <= n) {
+        if isAnchor.Has(idx) {
+            idx += 1
+            continue
+        }
+        spanStart := idx
+        while (idx <= n && !isAnchor.Has(idx))
+            idx += 1
+        spanEnd := idx - 1
+        leftIdx := spanStart - 1
+        rightIdx := idx
+        leftH := (leftIdx >= 1) ? rowInfo[leftIdx].house : 0
+        rightH := (rightIdx <= n) ? rowInfo[rightIdx].house : maxHouse + 1
+        leftStrong := (leftIdx >= 1 && IsStrongAnchor(rowInfo[leftIdx]))
+        rightStrong := (rightIdx <= n && IsStrongAnchor(rowInfo[rightIdx]))
+        curLo := leftH + 1
+        k := spanStart
+        while (k <= spanEnd) {
+            info := rowInfo[k]
+            oldH := info.house
+            remainAfter := spanEnd - k
+            rowLo := curLo
+            rowHi := rightH - 1 - remainAfter
+            if (rowLo > rowHi) {
+                if !IsStrongAnchor(info) {
+                    info.house := 0
+                    if (Cfg.trace || Cfg.traceOcrFail)
+                        traceLog .= " [R" info.rowIdx "drop:#" oldH "(nogap=" rowLo ".." rowHi ")]"
+                }
+                k += 1
+                continue
+            }
+            res := RevoteHouseInRange(info, rowLo, rowHi, pBox, bw, leftStrong, rightStrong)
+            if (res.house > 0) {
+                info.house := res.house
+                info.qty := Max(info.qty, ExtractOcrQty(info.rowTexts))
+                info.via := res.via
+                curLo := res.house + 1
+                if (Cfg.trace || Cfg.traceOcrFail)
+                    traceLog .= " [R" info.rowIdx res.via ":#" res.house "(from #" oldH ", " rowLo ".." rowHi ", s=" res.score "/" res.second ")]"
+            } else {
+                info.house := 0
+                curLo := rowLo + 1
+                if (Cfg.trace || Cfg.traceOcrFail)
+                    traceLog .= " [R" info.rowIdx "drop:#" oldH "(bounds=" rowLo ".." rowHi ", s=" res.score "/" res.second ")]"
+            }
+            k += 1
+        }
+    }
 }
 
 ReadListSpec(spec) {
@@ -2397,9 +2710,12 @@ ReadList() {
     maxRaw := 0
     fullMaxRaw := 0
     lastTrace := ""
+    lastRowMax := 0
     Loop 2 {
         traceLog := ""
         rowMax := ReadListRows(list, &traceLog)
+        if (rowMax > lastRowMax)
+            lastRowMax := rowMax
         if (rowMax > maxRaw)
             maxRaw := rowMax
         if (rowMax > fullMaxRaw)
@@ -2481,7 +2797,7 @@ ReadList() {
                     St.dirReset := true
                 }
                 r := GameRect()
-                hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.195), Round(r.w * 0.145), Round(r.h * 0.185), 0, 1)
+                hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.235), 0, 1)
                 SaveHBitmapPng(hbm, dir "\fail_list.png")
             }
         }
@@ -2496,12 +2812,16 @@ ReadList() {
     }
     St.lastListTrace := lastTrace
     St.lastListHouses := FormatHouseList(list)
-    if (maxRaw > 0)
+    if (maxRaw > 0) {
         St.lastRawHouses := maxRaw
-    else if (list.Count > 0)
+        St.rawCountExact := (lastRowMax > 0 && lastRowMax >= maxRaw)
+    } else if (list.Count > 0) {
         St.lastRawHouses := Max(St.lastRawHouses, list.Count)
-    else
+        St.rawCountExact := false
+    } else {
         St.lastRawHouses := 0
+        St.rawCountExact := false
+    }
     return list
 }
 
@@ -3258,6 +3578,8 @@ EnsureDir(dir) {
 LoadSettings() {
     defaults := [
         ["game", "window", "Window", "ahk_exe RobloxPlayerBeta.exe"],
+        ["game", "windowW", "WindowW", 1024],
+        ["game", "windowH", "WindowH", 768],
         ["walk", "speed", "Speed", 38],
         ["walk", "stationWalk", "StationWalk", "w:7900,a:2600,wa:350"],
         ["walk", "eggWalk", "EggWalk", "w:6500,a:2000,w:600"],
@@ -3485,7 +3807,7 @@ SaveFailedOcr(reason, thoughtHouses := "", rawTrace := "") {
             dir := base "\failed_ocr_" stamp "_" St.ocrFailSeq
         }
         DirCreate dir
-        hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.195), Round(r.w * 0.145), Round(r.h * 0.185), 0, 1)
+        hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.235), 0, 1)
         SaveHBitmapPng(hbm, dir "\delivery_list.png")
         logText := "Time: " FormatTime(, "yyyy-MM-dd HH:mm:ss") "`r`n"
         logText .= "Reason: " reason "`r`n"
