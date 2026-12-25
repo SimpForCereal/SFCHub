@@ -2,7 +2,7 @@
 #SingleInstance Force
 ;@Ahk2Exe-SetName SFC ScriptHub
 ;@Ahk2Exe-SetDescription Macroes made for Roblox RCU
-;@Ahk2Exe-SetVersion 1.1.0
+;@Ahk2Exe-SetVersion 1.1.3
 
 if !A_IsAdmin {
     try Run '*RunAs "' (A_IsCompiled ? A_ScriptFullPath : A_AhkPath '" /restart "' A_ScriptFullPath) '"'
@@ -26,7 +26,7 @@ DllCall("Winmm\timeBeginPeriod", "UInt", 1)
 #Include %A_ScriptDir%\lib\webhook\Webhook.ahk
 #Include %A_ScriptDir%\lib\updater\Updater.ahk
 
-global APP_VERSION := "1.1.1"
+global APP_VERSION := "1.1.3"
 
 global Cfg := {}
 global Data := {}

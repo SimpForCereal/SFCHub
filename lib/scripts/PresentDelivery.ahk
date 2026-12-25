@@ -115,7 +115,7 @@ HourlyRun() {
     Loop {
         ResetLog()
         PruneFailedOcrDirs()
-        LogLine("Starting new run.")
+        LogLine("Starting new run. [digit-fix v4]")
         Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
         St.paused := false
         St.consecFails := 0
@@ -672,6 +672,24 @@ DeliverAll(initialList := 0) {
                 ; retry from a fresh, known position via teleport (DeliverTo teleports when forceTp=true)
                 res := DeliverTo(house, remaining, true, walkFailed)
                 if !res.done {
+                    ; the game did not accept this house: try its known OCR look-alike
+                    static lookAlike := Map(12, 32, 16, 36, 1, 14, 10, 8)
+                    alt := lookAlike.Has(house) ? lookAlike[house] : 0
+                    if (alt && Data.houses.Has(alt) && !remaining.Has(alt)) {
+                        LogLine("House #" house " missed twice - trying look-alike #" alt)
+                        res := DeliverTo(alt, 0, false, walkFailed)
+                        if (res.done && !CheckHouseStillOnList(house)) {
+                            LogLine("Delivered at #" alt " - OCR had misread it as #" house)
+                            St.consecFails := 0
+                            St.delivered += count
+                            remaining.Delete(house)
+                            continue
+                        }
+                        LogLine("Look-alike #" alt " was not confirmed either (reached=" (res.done ? 1 : 0) ")")
+                    } else {
+                        why := !alt ? "none listed for this number" : !Data.houses.Has(alt) ? "#" alt " is not in the map data" : "#" alt " is already on the list"
+                        LogLine("No look-alike tried for #" house ": " why)
+                    }
                     St.consecFails += 1
                     if (St.consecFails >= 2 && Cfg.speed >= 43)
                         WarnNoAxe("Multiple houses missed in a row.")
@@ -1068,7 +1086,7 @@ CheckHouseStillOnList(house) {
                 break
             snap := ReadListSpec(spec)
             for k, v in snap.list
-                if !merged.Has(k)
+                if (!merged.Has(k) && (k = house || !ShapeRejects().Has(k)))
                     merged[k] := v
             if (snap.rawHouses > maxRaw)
                 maxRaw := snap.rawHouses
@@ -1784,6 +1802,231 @@ SampleInk(grid, h, w, fy, fx) {
     return r0 * (1 - dy) + r1 * dy
 }
 
+; Measures the number after '#' directly from row pixels.
+; count: 1 or 2 digits (0 = unsure). tens3: true when the first of two digits is clearly a '3'.
+NumberShape(pBox, y0, y1, bw) {
+    static tmpl1 := [
+        [0.36, 0.93], [0.99, 1.00], [0.97, 1.00], [0.36, 1.00],
+        [0.33, 1.00], [0.33, 1.00], [0.26, 0.95]
+    ]
+    static tmpl2 := [
+        [0.38, 0.91, 0.86, 0.23], [0.98, 0.83, 0.89, 0.88], [1.00, 0.17, 0.40, 1.00],
+        [0.33, 0.14, 0.86, 0.93], [0.30, 0.94, 0.99, 0.47], [0.98, 1.00, 0.81, 0.63],
+        [0.96, 1.00, 1.00, 0.99]
+    ]
+    static tmpl3 := [
+        [0.57, 0.95, 0.86, 0.25], [1.00, 0.78, 0.89, 0.88], [0.26, 0.46, 0.86, 0.85],
+        [0.00, 0.74, 1.00, 0.69], [0.67, 0.01, 0.49, 0.96], [1.00, 0.77, 0.89, 0.83],
+        [0.55, 0.94, 0.86, 0.24]
+    ]
+    info := {count: 0, tens3: false, width: 0.0}
+    bh := y1 - y0 + 1
+    if (bh < 5 || bw < 40)
+        return info
+    ; 256-bin luminance histogram to normalize ink [0=cream bg, 1=dark ink]
+    hist := []
+    Loop 256
+        hist.Push(0)
+    raw := []
+    Loop bh {
+        py := A_Index - 1
+        row := []
+        Loop bw {
+            px := A_Index - 1
+            argb := 0
+            DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBox, "int", px, "int", y0 + py, "uint*", &argb)
+            l := 0.299 * ((argb >> 16) & 0xFF) + 0.587 * ((argb >> 8) & 0xFF) + 0.114 * (argb & 0xFF)
+            row.Push(l)
+            b := Max(1, Min(256, Round(l) + 1))
+            hist[b] += 1
+        }
+        raw.Push(row)
+    }
+    total := bw * bh
+    tInk := Floor(total * 0.02), tBg := Floor(total * 0.90)
+    acc := 0, ink := 0, bg := 255, gotInk := false, gotBg := false
+    Loop 256 {
+        acc += hist[A_Index]
+        if (!gotInk && acc >= tInk)
+            ink := A_Index - 1, gotInk := true
+        if (!gotBg && acc >= tBg)
+            bg := A_Index - 1, gotBg := true
+    }
+    span := Max(40.0, bg - ink)
+    grid := []
+    Loop bh {
+        ry := raw[A_Index]
+        row := []
+        Loop bw {
+            v := (bg - ry[A_Index]) / span
+            row.Push(v < 0 ? 0.0 : (v > 1 ? 1.0 : v))
+        }
+        grid.Push(row)
+    }
+    ; Find word runs using rows 1..bh-1 so 1px descenders from "(x2)" above cannot bridge gaps
+    rawRuns := []
+    inR := false, rs := 0
+    Loop bw {
+        px := A_Index - 1
+        hasInk := false
+        py := 2
+        while (py <= bh) {
+            if (grid[py][px + 1] > 0.35) {
+                hasInk := true
+                break
+            }
+            py += 1
+        }
+        if (hasInk && !inR)
+            inR := true, rs := px
+        else if (!hasInk && inR) {
+            inR := false
+            rawRuns.Push([rs, px - 1])
+        }
+    }
+    if inR
+        rawRuns.Push([rs, bw - 1])
+    ; Merge 1px internal gaps (keeps "House" and "#3 4" together; splits words on >=2 empty cols)
+    runs := []
+    for r in rawRuns {
+        if (runs.Length > 0 && (r[1] - runs[runs.Length][2] - 1) <= 1)
+            runs[runs.Length][2] := r[2]
+        else
+            runs.Push([r[1], r[2]])
+    }
+    idx := 1
+    if (runs.Length > 0 && runs[1][1] <= 4 && (runs[1][2] - runs[1][1]) <= 6) {
+        bx := runs[1][1], maxCol := 0.0
+        while (bx <= runs[1][2]) {
+            cSum := 0.0
+            Loop bh
+                cSum += grid[A_Index][bx + 1]
+            if (cSum / bh > maxCol)
+                maxCol := cSum / bh
+            bx += 1
+        }
+        if (maxCol > 0.70)
+            idx := 2
+    }
+    ; Skip optional left border and optional bullet dash '-' (may drop below threshold) before "House"
+    while (runs.Length >= idx + 2 && (runs[idx][2] - runs[idx][1]) <= Max(5, Round(bh * 0.8)))
+        idx += 1
+    if (runs.Length < idx + 1)
+        return info
+    gx0 := runs[idx + 1][1], gx1 := runs[idx + 1][2]
+    if (gx1 - gx0 < 6)
+        return info
+    u := (bh - 1) / 6.0
+    ; Locate the '#' -> digit valley right after '#'s right bar
+    vFrom := Max(gx0 + 3, Round(gx0 + 4.5 * u))
+    vTo := Min(bw - 1, Round(gx0 + 7.2 * u))
+    if (vTo < vFrom)
+        return info
+    minCol := 9.0, valleyX := vFrom
+    vx := vFrom
+    while (vx <= vTo) {
+        cSum := 0.0
+        Loop bh
+            cSum += grid[A_Index][vx + 1]
+        cm := cSum / bh
+        if (cm < minCol)
+            minCol := cm, valleyX := vx
+        vx += 1
+    }
+    if (minCol > 0.30)
+        return info
+    dStart := valleyX + 1
+    ; Verify '#' peak exists immediately left of the valley
+    peakL := 0.0
+    lx := Max(gx0, valleyX - 3)
+    while (lx < valleyX) {
+        cSum := 0.0
+        Loop bh
+            cSum += grid[A_Index][lx + 1]
+        cm := cSum / bh
+        if (cm > peakL)
+            peakL := cm
+        lx += 1
+    }
+    if (peakL < 0.58)
+        return info
+    info.width := (gx1 - dStart) / u
+    if (info.width >= 1.0 && info.width <= 4.2)
+        info.count := 1
+    else if (info.width >= 4.8 && info.width <= 10.0)
+        info.count := 2
+    if (info.count != 2)
+        return info
+    mse1 := 9.0, mse2 := 9.0, mse3 := 9.0
+    for shift in [0.0, 0.5] {
+        xBase := dStart + shift
+        e1 := 0.0
+        Loop 7 {
+            r := A_Index
+            Loop 2 {
+                dv := SampleInk(grid, bh, bw, (r - 1) * u, xBase + (A_Index - 1) * u) - tmpl1[r][A_Index]
+                e1 += dv * dv
+            }
+        }
+        e1 /= 14.0
+        if (e1 < mse1)
+            mse1 := e1
+        e2 := 0.0, e3 := 0.0
+        Loop 7 {
+            r := A_Index
+            Loop 4 {
+                sv := SampleInk(grid, bh, bw, (r - 1) * u, xBase + (A_Index - 1) * u)
+                d2 := sv - tmpl2[r][A_Index], e2 += d2 * d2
+                d3 := sv - tmpl3[r][A_Index], e3 += d3 * d3
+            }
+        }
+        e2 /= 28.0, e3 /= 28.0
+        if (e2 < mse2)
+            mse2 := e2
+        if (e3 < mse3)
+            mse3 := e3
+    }
+    info.tens3 := (mse3 <= 0.10 && mse1 - mse3 >= 0.04 && mse2 - mse3 >= 0.04)
+    return info
+}
+
+; Raw OCR values that the pixel check overruled during the last row read.
+ShapeRejects() {
+    static rejected := Map()
+    return rejected
+}
+
+ShapeAllows(shape, house) {
+    if (shape.count = 2 && house < 10)
+        return false
+    if (shape.count = 1 && house = 10)
+        return false
+    if (shape.tens3 && house >= 10 && house < 20)
+        return false
+    return true
+}
+
+; Fixes known OCR confusions: 3x read as 1x, 14 read as 1, 8 read as 10.
+; Returns the corrected house, or 0 when the read is impossible and cannot be repaired.
+FixHouseByShape(house, pBox, y0, y1, bw) {
+    shape := NumberShape(pBox, y0, y1, bw)
+    fixed := house
+    if (shape.tens3 && fixed >= 10 && fixed < 20)
+        fixed += 20
+    else if (shape.count = 2 && fixed < 10) {
+        h4 := MatchHouseEndsIn4(pBox, y0, y1, bw)
+        fixed := (h4 >= 10) ? h4 : 0
+    } else if (shape.count = 1 && fixed = 10)
+        fixed := MatchTrailing8As3(pBox, y0, y1, bw) ? 8 : 0
+    if (fixed > 0 && !Data.houses.Has(fixed))
+        fixed := 0
+    if (fixed != house) {
+        ShapeRejects()[house] := true
+        LogLine("Pixel check: OCR read #" house " (width " Round(shape.width, 1) ") -> " (fixed ? "#" fixed : "rejected"))
+    }
+    return fixed
+}
+
 ; Detects a Delivery List row ending in '4' (#4/#14/#24/#34) directly from row pixels.
 ; Returns 4, 14, 24, 34, or 0 if not a confident trailing-4 match.
 MatchHouseEndsIn4(pBox, y0, y1, bw) {
@@ -2260,6 +2503,7 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
         baseScale := 4 * 1080 / r.h
         rowInfo := []
         earlyStop := false
+        ShapeRejects().Clear()
         for rowIdx, b in bands {
             fyBand := (by0 - r.y + Max(0, b[1] - 1)) / r.h
             fhBand := (b[2] - b[1] + 3) / r.h
@@ -2340,6 +2584,18 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                     }
                     if better
                         winH := k, winV := vc, winHasH := hh, winC := cc, winS := sv, winU := uv, winSt := stv, winF := fi
+                }
+                ; a repeated '#NN' read beats a winner that never kept its '#' (split passes can turn 36 into 16)
+                if !hashVotes.Has(winH) {
+                    bestHash := 0, bestHashV := 1
+                    for k, n in hashVotes {
+                        if (n > bestHashV)
+                            bestHash := k, bestHashV := n
+                    }
+                    if bestHash {
+                        LogLine("Vote fix: #" bestHash " kept its '#' in " bestHashV " reads - using it over #" winH)
+                        winH := bestHash, winV := votes[winH], winHasH := 1, winC := voteClasses[winH].Count
+                    }
                 }
                 if (winH >= 1 && winH <= 3 && votes.Has(winH * 10 + 7) && hashVotes.Has(winH * 10 + 7)) {
                     LogLine("TRACE row " rowIdx ": #" winH " had a '#" (winH * 10 + 7) "' read in another pass - using #" (winH * 10 + 7))
@@ -2450,6 +2706,12 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                     traceLog .= " [R" rowIdx "miss:y" b[1] ".." b[2] "]"
                 }
             }
+            if (info.house > 0) {
+                seen := info.house
+                info.house := FixHouseByShape(seen, pBox, b[1], b[2], bw)
+                if (info.house != seen && info.house > 0)
+                    info.via := "shape"
+            }
             rowInfo.Push(info)
             if (stopAtHouse > 0 && info.house = stopAtHouse) {
                 earlyStop := true
@@ -2474,13 +2736,13 @@ RowAnchorWeight(info) {
         return 0
     if (info.via = "g4")
         return 6 + (info.votes.Has(info.house) ? Min(info.voteCount, 3) : 0)
-    if (info.via = "g8" || info.via = "ng8")
+    if (info.via = "g8" || info.via = "ng8" || info.via = "shape")
         return 6
     return (info.hasHash ? 5 : 0) + info.modeCount * 3 + Min(info.voteCount, 4)
 }
 
 IsStrongAnchor(info) {
-    return (info.via = "g4" || info.via = "g8" || info.via = "ng8" || info.hasHash || info.modeCount >= 2)
+    return (info.via = "g4" || info.via = "g8" || info.via = "ng8" || info.via = "shape" || info.hasHash || info.modeCount >= 2)
 }
 
 ExtractHouseTokenForRevote(rawText) {
@@ -2553,6 +2815,16 @@ RevoteHouseInRange(info, rowLo, rowHi, pBox, bw, leftStrong, rightStrong) {
         }
         h += 1
     }
+    shape := NumberShape(pBox, info.b[1], info.b[2], bw)
+    blocked := []
+    for cand, _ in scores {
+        if !ShapeAllows(shape, cand)
+            blocked.Push(cand)
+    }
+    for cand in blocked
+        scores.Delete(cand)
+    for cand, _ in scores
+        onlyH := cand
     if (scores.Count = 0)
         return {house: 0, score: 0, second: 0, via: "none"}
     for cand, _ in scores {
@@ -2735,6 +3007,10 @@ ReadList() {
                     maxRaw := snap.rawHouses
                 if (spec[4] >= 0.05 && snap.rawHouses > fullMaxRaw)
                     fullMaxRaw := snap.rawHouses
+                for bad, _ in ShapeRejects() {
+                    if snap.list.Has(bad)
+                        snap.list.Delete(bad)
+                }
                 if (list.Count = 0 && snap.list.Count > 0 && snap.list.Count >= maxRaw) {
                     list := snap.list
                     break
