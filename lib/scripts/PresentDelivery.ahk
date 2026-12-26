@@ -394,10 +394,18 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
             ScriptRunner.WaitForGuard(30000, () => St.stop)
         }
     }
+    Cfg.snowStockings := IniRead(IniPath(), "idle", "SnowStockings", Cfg.snowStockings) != "0"
     locLabel := (loc = "snow") ? "at snow" : (loc = "egg") ? "at egg" : "off idle"
     Note(Format("Hourly wait: {} until top of next hour (~{}m {}s). {} to stop.", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 5000)
     lastTip := 0
     lastJump := NowMs()
+    stkOpen := false
+    stkRefused := false
+    stkNextTry := 0
+    stkLastPoll := 0
+    stkLastOpenTick := 0
+    stkMissCount := 0
+    stkMissTick := 0
     prefix := summary != "" ? summary " | " : ""
     Loop {
         cur := HourKey()
@@ -405,19 +413,80 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
             ToolTip()
             ScriptRunner.WaitForGuard(30000, () => St.stop)
             ScriptRunner.SetScriptBusy("present_delivery", true, 0)
+            if (loc = "snow" && Cfg.snowStockings) {
+                Note("Closing Stockings before starting hourly delivery cycle...")
+                if ScriptRunner.IsRunning("stockings")
+                    ScriptRunner.Stop("stockings", 2500)
+                EnsureRobloxFocus()
+                if (stkOpen || PdStkHasAnyUiOpen())
+                    PdStkStopAndCloseModals()
+            }
             Note("Top of the hour (" FormatTime(, "HH:mm:ss") ") - returning to presents!")
             return
         }
         now := NowMs()
+        rem := SecondsUntilNextHour(doneHour)
         if (atIdle && !ScriptRunner.IsRunning("session_guard") && now - lastJump >= 600000) {
             lastJump := now
             FocusGame()
             Tap("Space")
             LogLine("Anti-idle jump (" locLabel ").")
         }
+        if (loc = "snow" && Cfg.snowStockings && !stkRefused && !ScriptRunner.IsRunning("stockings") && !ScriptRunner.IsGuardActive()) {
+            if stkOpen {
+                if (now - stkLastPoll >= 2500) {
+                    stkLastPoll := now
+                    if WinActive(Cfg.window) {
+                        if PdStkIsStopOpeningVisible(true) {
+                            stkMissCount := 0
+                            stkMissTick := 0
+                        } else if (now - stkLastOpenTick >= 2000) {
+                            if (stkMissCount = 0) {
+                                stkMissCount := 1
+                                stkMissTick := now
+                            } else if (now - stkMissTick >= 1500) {
+                                stkOpen := false
+                                stkMissCount := 0
+                                stkCfg := PdLoadStockingsSettings()
+                                stkNextTry := now + stkCfg.retrySec * 1000
+                                LogLine("Stockings: Frozen Stocking finished opening — next check in " stkCfg.retrySec "s.")
+                            }
+                        }
+                    }
+                }
+            } else if (rem > 25 && now >= stkNextTry) {
+                guardSoon := ScriptRunner.IsRunning("session_guard") ? ScriptRunner.SecondsUntilNextAction("present_delivery") : -1
+                if (guardSoon < 0 || guardSoon > 12) {
+                    ScriptRunner.WaitForGuard(15000, () => St.stop)
+                    nextHourUtc := ScriptRunner.NowUtc() + Max(1, SecondsUntilNextHour(doneHour))
+                    ScriptRunner.SetScriptBusy("present_delivery", true, nextHourUtc)
+                    stkCfg := 0
+                    res := ""
+                    try res := PdStkEnsureOpening(&stkCfg)
+                    finally {
+                        nextHourUtc := ScriptRunner.NowUtc() + Max(1, SecondsUntilNextHour(doneHour))
+                        ScriptRunner.SetScriptBusy("present_delivery", false, nextHourUtc)
+                    }
+                    now := NowMs()
+                    if (res = "opened") {
+                        stkOpen := true
+                        stkLastOpenTick := now
+                        stkLastPoll := now
+                        stkMissCount := 0
+                        stkMissTick := 0
+                    } else if (res = "refused") {
+                        stkRefused := true
+                    } else {
+                        retryMs := IsObject(stkCfg) ? (stkCfg.retrySec * 1000) : 60000
+                        stkNextTry := now + retryMs
+                    }
+                }
+            }
+        }
         if (now - lastTip >= 15000) {
             rem := SecondsUntilNextHour(doneHour)
-            ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left) - {} to stop", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 10, 10
+            stkSuffix := (loc = "snow" && Cfg.snowStockings && stkOpen) ? " | Stockings: opening" : ""
+            ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left){} - {} to stop", locLabel, rem // 60, Mod(rem, 60), stkSuffix, FormatKeyLabel(Cfg.keyStop)), 10, 10
             lastTip := now
         }
         if (loc = "egg" && !ScriptRunner.IsGuardActive())
@@ -444,6 +513,14 @@ FullRun(idleLoc := "egg") {
     loc := IsInteger(idleLoc) ? (idleLoc ? NormalizeIdleMode(Cfg.idleMode) : "") : StrLower(Trim(String(idleLoc)))
     St.stationEmpty := false
     EnsureRobloxFocus()    ; must come first: reading the screen needs Roblox in front
+    if (loc = "snow" || NormalizeIdleMode(Cfg.idleMode) = "snow" || PdStkIsStopOpeningVisible(true)) {
+        if ScriptRunner.IsRunning("stockings")
+            ScriptRunner.Stop("stockings", 2500)
+        if PdStkHasAnyUiOpen() {
+            Note("Closing active Stockings UI before gift cycle...")
+            PdStkStopAndCloseModals()
+        }
+    }
     CloseTabList()    ; an open player list hides the teleport menu
     if (loc = "snow") {
         St.delivered := 0
@@ -1215,6 +1292,8 @@ ReturnToSnow() {
 TeleportToSnow() {
     Hold([])
     EnsureRobloxFocus()
+    if PdStkHasAnyUiOpen()
+        PdStkStopAndCloseModals()
     CloseTabList()
     EnsureTreePopupClosed()
     EnsureElfTutelClosed()
@@ -1517,6 +1596,740 @@ StartSnowAutoCollecting() {
     Note("Farming Snow (Auto Collecting started).", 0)
 }
 
+; --------------------------------------------- Stockings during Snow farming --
+
+PdLoadStockingsSettings() {
+    path := IniPath()
+    Num(key, defVal, lo := 0, hi := 999999) {
+        v := IniRead(path, "stockings", key, defVal)
+        return IsNumber(v) ? Max(lo, Min(hi, Number(v))) : defVal
+    }
+    return {
+        openAll: IniRead(path, "stockings", "OpenAll", "1") != "0",
+        retrySec: Round(Num("RetrySec", 60, 10, 3600)),
+        remoteBtnX: Num("RemoteBtnX", 0.095, 0.01, 0.99),
+        remoteBtnY: Num("RemoteBtnY", 0.620, 0.01, 0.99),
+        eventTabX: Num("EventTabX", 0.270, 0.01, 0.99),
+        eventTabY: Num("EventTabY", 0.517, 0.01, 0.99),
+        leftArrowX: Num("LeftArrowX", 0.399, 0.01, 0.99),
+        leftArrowY: Num("LeftArrowY", 0.332, 0.01, 0.99),
+        maxArrowClicks: Round(Num("MaxArrowClicks", 6, 1, 20))
+    }
+}
+
+PdClickFrac(fx, fy) {
+    rect := GameRect()
+    ClickAt(rect.x + rect.w * fx, rect.y + rect.h * fy)
+}
+
+PdOcrBox(fx, fy, fw, fh, scale := 2.5, pad := 16) {
+    rect := GameRect()
+    rx := Round(rect.x + rect.w * fx), ry := Round(rect.y + rect.h * fy)
+    w := Round(rect.w * fw), h := Round(rect.h * fh)
+    if (w < 4 || h < 4)
+        return 0
+    usedScale := Min(scale, (OCR.MaxImageDimension - 64) / Max(w, h))
+    obj := ReadAreaSmooth(fx, fy, fw, fh, scale, 0, 1.0, 7, pad)
+    return {obj: obj, rx: rx, ry: ry, cx: rect.x, cy: rect.y, cw: rect.w, ch: rect.h, sc: usedScale, pad: pad}
+}
+
+PdFindColorCenter(fx, fy, fw, fh, pred, minHits := 80) {
+    if !EnsureGdip()
+        return 0
+    rect := GameRect()
+    rx := Round(rect.x + rect.w * fx), ry := Round(rect.y + rect.h * fy)
+    rw := Max(2, Round(rect.w * fw)), rh := Max(2, Round(rect.h * fh))
+    hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    sumX := 0, sumY := 0, hits := 0
+    try {
+        y := 0
+        while (y < rh) {
+            x := 0
+            while (x < rw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if pred(rc, gc, bc)
+                        sumX += x, sumY += y, hits += 1
+                }
+                x += 2
+            }
+            y += 2
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    if (hits < minHits)
+        return 0
+    return {x: Round((rx + sumX / hits - rect.x) / rect.w, 4), y: Round((ry + sumY / hits - rect.y) / rect.h, 4)}
+}
+
+PdStkMoveWiggle(fx, fy) {
+    rect := GameRect()
+    x := Round(rect.x + rect.w * fx), y := Round(rect.y + rect.h * fy)
+    MouseMove x, y, 0
+    Nap(20)
+    MouseMove 2, 2, 0, "R"
+    Nap(15)
+    MouseMove -2, -2, 0, "R"
+    Nap(25)
+}
+
+PdStkDragClientFrac(fx0, fy0, fx1, fy1, steps := 10) {
+    rect := GameRect()
+    x0 := Round(rect.x + rect.w * fx0), y0 := Round(rect.y + rect.h * fy0)
+    x1 := Round(rect.x + rect.w * fx1), y1 := Round(rect.y + rect.h * fy1)
+    PdStkMoveWiggle(fx0, fy0)
+    Click "Down"
+    try {
+        Nap(40)
+        Loop steps {
+            t := A_Index / steps
+            MouseMove Round(x0 + (x1 - x0) * t), Round(y0 + (y1 - y0) * t), 0
+            Nap(18)
+        }
+        Nap(35)
+    } finally {
+        Click "Up"
+    }
+}
+
+PdStkFindStopOpeningPill(rect, &dbg := "") {
+    dbg := ""
+    if (rect.w < 100 || rect.h < 100 || !EnsureGdip())
+        return 0
+    rx := Round(rect.x + rect.w * 0.39), ry := Round(rect.y + rect.h * 0.925)
+    rw := Max(4, Round(rect.w * 0.22)), rh := Max(4, Round(rect.h * 0.065))
+    hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    try {
+        step := Max(2, Round(rw / 90))
+        rose := 0, white := 0, stroke := 0, tot := 0
+        sumX := 0, sumY := 0, minX := rw, maxX := 0
+        y := 0
+        while (y < rh) {
+            x := 0
+            while (x < rw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    tot += 1
+                    if (rc >= 200 && gc <= 80 && bc >= 35 && bc <= 115 && (bc - gc) >= 18) {
+                        rose += 1, sumX += x, sumY += y
+                        if (x < minX)
+                            minX := x
+                        if (x > maxX)
+                            maxX := x
+                    } else if (rc >= 235 && gc >= 235 && bc >= 235) {
+                        white += 1
+                    } else if (rc >= 55 && rc <= 120 && gc <= 25 && bc >= 5 && bc <= 40) {
+                        stroke += 1
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        if (tot < 50)
+            return 0
+        rFrac := rose / tot, wFrac := white / tot, sFrac := stroke / tot
+        span := rose > 0 ? (maxX - minX) / rect.w : 0.0
+        dbg := Format("pill r={:.1f}% w={:.1f}% s={:.1f}% span={:.3f}", rFrac * 100, wFrac * 100, sFrac * 100, span)
+        if (rFrac >= 0.14 && wFrac >= 0.04 && sFrac >= 0.08 && span >= 0.12) {
+            px := rx + sumX / rose
+            py := ry + sumY / rose
+            return {x: (px - rect.x) / rect.w, y: (py - rect.y) / rect.h, src: "pill"}
+        }
+        return 0
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
+PdStkFindStopOpeningButton(&dbg := "", fastOnly := false) {
+    dbg := ""
+    if !WinActive(Cfg.window)
+        return 0
+    rect := GameRect()
+    pillDbg := ""
+    pill := PdStkFindStopOpeningPill(rect, &pillDbg)
+    if IsObject(pill)
+        return pill
+    passes := fastOnly ? [[3.0, 20]] : [[3.0, 20], [2.5, 16], [3.5, 22]]
+    for pass in passes {
+        res := PdOcrBox(0.36, 0.92, 0.28, 0.08, pass[1], pass[2])
+        if !IsObject(res)
+            continue
+        txt := Trim(RegExReplace(res.obj.Text, "[\r\n]+", " "))
+        if (dbg = "" && txt != "")
+            dbg := SubStr(txt, 1, 50)
+        if !RegExMatch(txt, "i)(?:stop\s*open[il1]n|\bstop\b.*open|\bopen[il1]ng\b)")
+            continue
+        for w in res.obj.Words {
+            if RegExMatch(w.Text, "i)(?:stop|open)") {
+                br := w.BoundingRect
+                px := res.rx + (br.x + br.w / 2 - res.pad) / res.sc
+                py := res.ry + (br.y + br.h / 2 - res.pad) / res.sc
+                return {x: (px - res.cx) / res.cw, y: (py - res.cy) / res.ch, src: pass[1] = 3.0 ? "ocr3" : (pass[1] = 2.5 ? "ocr" : "ocr35")}
+            }
+        }
+        return {x: 0.48, y: 0.96, src: "fallback"}
+    }
+    if (pillDbg != "")
+        dbg := (dbg != "" ? dbg " | " : "") pillDbg
+    return 0
+}
+
+PdStkIsStopOpeningVisible(fastOnly := false) {
+    dbg := ""
+    return IsObject(PdStkFindStopOpeningButton(&dbg, fastOnly))
+}
+
+PdStkIsRemoteMachinesOpen() {
+    txt := ReadAreaSmooth(0.29, 0.23, 0.42, 0.48, 2.0, 0, 1.0, 7, 16).Text
+    return RegExMatch(txt, "i)(?:remote\s*[.,\-_]?\s*mach|winter\s*shop|wint[e3o]r\s*(?:rewards|tickets)|snowball|christmas\s*(?:backpack|tree|prestige)|bakery\s*(?:helper|index)|elf\s*(?:tutel|craft)|santa\s*pass)") > 0
+}
+
+PdStkIsEventTabActive() {
+    txt := ReadAreaSmooth(0.29, 0.23, 0.42, 0.48, 2.0, 0, 1.0, 7, 16).Text
+    return RegExMatch(txt, "i)(?:christmas|snowball|wint[e3o]r|bakery|stock[il1]n|elf|elves|santa|tutel)") > 0
+}
+
+PdStkIsModalOpen() {
+    lblTxt := ReadAreaSmooth(0.32, 0.56, 0.36, 0.07, 2.5, 0, 1.0, 7, 16).Text
+    if RegExMatch(lblTxt, "i)open\s*(?:1|all)")
+        return true
+    hdrTxt := ReadAreaSmooth(0.28, 0.295, 0.44, 0.14, 2.5, 0, 1.0, 7, 20).Text
+    return RegExMatch(hdrTxt, "i)(?:fr[o0]z[e3]n|st[o0]ck[il1]n|get\s*e[l1]v|better\s*st[o0]ck)") > 0
+}
+
+PdStkReadBannerText() {
+    txt := Trim(RegExReplace(ReadAreaSmooth(0.30, 0.302, 0.40, 0.062, 2.5, 0, 1.0, 7, 20).Text, "[\r\n]+", " "))
+    if RegExMatch(txt, "i)fr[o0]z[e3]n")
+        return txt
+    txt2 := Trim(RegExReplace(ReadAreaSmooth(0.30, 0.302, 0.40, 0.062, 3.0, 0, 1.0, 7, 20).Text, "[\r\n]+", " "))
+    if RegExMatch(txt2, "i)fr[o0]z[e3]n")
+        return txt2
+    return txt != "" ? txt : txt2
+}
+
+PdStkIsRewardBannerVisible() {
+    txt := ReadAreaSmooth(0.16, 0.30, 0.68, 0.42, 1.5, 0, 1.0, 7, 16).Text
+    hits := 0
+    for pat in ["i)\be[l1]f\b", "i)\brare\b", "i)\bep[il1]c\b", "i)candy\s*can", "i)ornament", "i)legendary", "i)myth[il1]c"] {
+        if RegExMatch(txt, pat)
+            hits += 1
+    }
+    return hits >= 2
+}
+
+PdStkHasAnyUiOpen() {
+    if !WinActive(Cfg.window)
+        return false
+    return PdStkIsStopOpeningVisible(true) || PdStkIsModalOpen() || PdStkIsRemoteMachinesOpen()
+}
+
+PdStkCloseModal(skipCheck := false) {
+    if (!skipCheck && !PdStkIsModalOpen())
+        return
+    PdClickFrac(0.706, 0.275)
+    Nap(140)
+    if PdStkIsModalOpen() {
+        xBtn := PdFindColorCenter(0.675, 0.240, 0.065, 0.070, (rc, gc, bc) => (rc >= 200 && gc <= 80 && bc <= 80), 40)
+        if xBtn {
+            PdClickFrac(xBtn.x, xBtn.y)
+            Nap(140)
+        }
+    }
+}
+
+PdStkCloseRemoteMachines(stkCfg, skipCheck := false) {
+    if (!skipCheck && !PdStkIsRemoteMachinesOpen())
+        return
+    xBtn := PdFindColorCenter(0.650, 0.190, 0.130, 0.110, (rc, gc, bc) => (rc >= 200 && gc <= 80 && bc <= 80), 40)
+    if xBtn {
+        LogLine(Format("Stockings: closing Remote Machines (red X) at ({:.4f}, {:.4f}).", xBtn.x, xBtn.y))
+        PdClickFrac(xBtn.x, xBtn.y)
+    } else {
+        LogLine("Stockings: closing Remote Machines (toggle Remote button).")
+        PdClickFrac(stkCfg.remoteBtnX, stkCfg.remoteBtnY)
+    }
+    Nap(140)
+}
+
+; Stops active Stockings opening, waits out any Elf reward overlay wave, and closes Stockings & Remote modals.
+PdStkStopAndCloseModals() {
+    stkCfg := PdLoadStockingsSettings()
+    didStop := false
+    EnsureRobloxFocus()
+    Loop 3 {
+        passActed := false
+        Loop 4 {
+            stopDbg := ""
+            pt := PdStkFindStopOpeningButton(&stopDbg, false)
+            if !IsObject(pt)
+                break
+            LogLine(Format("Stockings: clicking Stop Opening ({}) at ({:.4f}, {:.4f})...", pt.src, pt.x, pt.y))
+            PdClickFrac(pt.x, pt.y)
+            didStop := true
+            passActed := true
+            Nap(250)
+        }
+        if PdStkIsRewardBannerVisible() {
+            passActed := true
+            LogLine("Stockings: Elf reward overlay visible — waiting for it to clear...")
+            tWait := ActiveMs() + 6000
+            while (ActiveMs() < tWait && PdStkIsRewardBannerVisible()) {
+                dbg2 := ""
+                pt2 := PdStkFindStopOpeningButton(&dbg2, true)
+                if IsObject(pt2) {
+                    LogLine(Format("Stockings: clicking Stop Opening ({}) during overlay at ({:.4f}, {:.4f})...", pt2.src, pt2.x, pt2.y))
+                    PdClickFrac(pt2.x, pt2.y)
+                    didStop := true
+                }
+                Nap(250)
+            }
+        }
+        if PdStkIsModalOpen() {
+            LogLine("Stockings: closing Stockings modal (pass " A_Index "/3).")
+            PdStkCloseModal(true)
+            didStop := true
+            passActed := true
+        }
+        if PdStkIsRemoteMachinesOpen() {
+            PdStkCloseRemoteMachines(stkCfg, true)
+            didStop := true
+            passActed := true
+        }
+        if !passActed {
+            if !didStop
+                break
+            Nap(80)
+            if (!PdStkIsStopOpeningVisible() && !PdStkIsModalOpen() && !PdStkIsRemoteMachinesOpen() && !PdStkIsRewardBannerVisible())
+                break
+        } else {
+            Nap(120)
+        }
+    }
+    return didStop
+}
+
+PdStkFindScrollbarThumb() {
+    if !EnsureGdip()
+        return 0
+    rect := GameRect()
+    xStart := Round(rect.w * 0.690), xEnd := Round(rect.w * 0.703)
+    yStart := Round(rect.h * 0.340), yEnd := Round(rect.h * 0.695)
+    rx := rect.x + xStart, ry := rect.y + yStart
+    rw := Max(4, xEnd - xStart + 1), rh := Max(4, yEnd - yStart + 1)
+    hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    try {
+        minRun := Max(10, Round(rect.h * 0.030))
+        minRowDark := Max(4, Round(rect.w * 0.006))
+        bestY0 := -1, bestY1 := -1, bestLen := 0
+        curY0 := -1, curY1 := -1, sumX := 0, totalHits := 0
+        bestSumX := 0, bestHits := 0
+        y := 0
+        while (y < rh) {
+            rowDark := 0, rowSumX := 0, x := 0
+            while (x < rw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc < 45 && gc < 45 && bc < 55)
+                        rowDark += 1, rowSumX += x
+                }
+                x += 1
+            }
+            if (rowDark >= minRowDark) {
+                if (curY0 < 0)
+                    curY0 := y, sumX := 0, totalHits := 0
+                curY1 := y, sumX += rowSumX, totalHits += rowDark
+            } else if (curY0 >= 0) {
+                len := curY1 - curY0 + 1
+                if (len > bestLen)
+                    bestLen := len, bestY0 := curY0, bestY1 := curY1, bestSumX := sumX, bestHits := totalHits
+                curY0 := -1
+            }
+            y += 1
+        }
+        if (curY0 >= 0) {
+            len := curY1 - curY0 + 1
+            if (len > bestLen)
+                bestLen := len, bestY0 := curY0, bestY1 := curY1, bestSumX := sumX, bestHits := totalHits
+        }
+        if (bestLen < minRun || bestHits <= 0)
+            return 0
+        fx := (xStart + bestSumX / bestHits) / rect.w
+        fy0 := (yStart + bestY0) / rect.h
+        fy1 := (yStart + bestY1) / rect.h
+        return {x: Round(fx, 4), y: Round((fy0 + fy1) / 2, 4), y0: Round(fy0, 4), y1: Round(fy1, 4)}
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
+PdStkCountRedIconPixels(fx, fy, fw, fh) {
+    if !EnsureGdip()
+        return 0
+    rect := GameRect()
+    x0 := Round(rect.x + rect.w * fx), y0 := Round(rect.y + rect.h * fy)
+    w := Max(2, Round(rect.w * fw)), h := Max(2, Round(rect.h * fh))
+    hbm := OCR.CreateHBitmap(x0, y0, w, h, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    hits := 0
+    try {
+        y := 0
+        while (y < h) {
+            x := 0
+            while (x < w) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc >= 190 && gc <= 80 && bc <= 80)
+                        hits += 1
+                }
+                x += 1
+            }
+            y += 1
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    return hits
+}
+
+PdStkFindOpenButton() {
+    res := PdOcrBox(0.31, 0.30, 0.28, 0.40, 2.5, 16)
+    directY := -1, bakeryIndexY := -1, elfCraftingY := -1
+    if IsObject(res) {
+        for lineObj in res.obj.Lines {
+            if (lineObj.Words.Length = 0)
+                continue
+            lineTxt := ""
+            sumY := 0
+            for wd in lineObj.Words {
+                lineTxt .= wd.Text " "
+                sumY += wd.y + wd.h / 2
+            }
+            lineTxt := Trim(lineTxt)
+            fy := (res.ry + (sumY / lineObj.Words.Length - res.pad) / res.sc - res.cy) / res.ch
+            if (directY < 0 && RegExMatch(lineTxt, "i)(?:st[o0]ck[il1]n|get\s*e[l1]v)") && fy >= 0.34 && fy <= 0.67)
+                directY := fy
+            if (bakeryIndexY < 0 && RegExMatch(lineTxt, "i)baker[yv]\s*[il1]ndex|cookies\s*for\s*rewards"))
+                bakeryIndexY := fy
+            if (elfCraftingY < 0 && RegExMatch(lineTxt, "i)e[l1]f\s*craft|craft\s*your\s*e[l1]v"))
+                elfCraftingY := fy
+        }
+    }
+    candY := -1, src := ""
+    if (directY >= 0)
+        candY := directY, src := "ocr-stockings"
+    else if (bakeryIndexY >= 0 && elfCraftingY > bakeryIndexY + 0.10)
+        candY := (bakeryIndexY + elfCraftingY) / 2, src := "ocr-between"
+    else if (bakeryIndexY >= 0 && bakeryIndexY >= 0.34 && bakeryIndexY <= 0.56)
+        candY := bakeryIndexY + 0.088, src := "ocr-below-bakery"
+    else if (elfCraftingY >= 0 && elfCraftingY >= 0.44 && elfCraftingY <= 0.67)
+        candY := elfCraftingY - 0.086, src := "ocr-above-elf"
+    if (candY >= 0.35 && candY <= 0.66) {
+        greenBtn := PdFindColorCenter(0.575, Max(0.30, candY - 0.030), 0.108, 0.060,
+            (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
+        if greenBtn
+            return {x: greenBtn.x, y: greenBtn.y, src: src}
+    }
+    if (PdStkCountRedIconPixels(0.325, 0.455, 0.036, 0.055) >= 60) {
+        greenBtn := PdFindColorCenter(0.575, 0.450, 0.108, 0.060,
+            (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
+        if greenBtn
+            return {x: greenBtn.x, y: greenBtn.y, src: "icon-fallback"}
+    }
+    return 0
+}
+
+PdStkFindLeftArrow(stkCfg) {
+    fallback := {x: stkCfg.leftArrowX, y: stkCfg.leftArrowY, src: "fallback"}
+    if !EnsureGdip()
+        return fallback
+    rect := GameRect()
+    rx := Round(rect.x + rect.w * 0.295), ry := Round(rect.y + rect.h * 0.312)
+    rw := Max(4, Round(rect.w * 0.220)), rh := Max(4, Round(rect.h * 0.042))
+    hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return fallback
+    try {
+        inCluster := false, gap := 0
+        sumX := 0, sumY := 0, hits := 0
+        x := 0
+        while (x < rw) {
+            colHits := 0, colSumY := 0, y := 0
+            while (y < rh) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc >= 235 && gc >= 235 && bc >= 235)
+                        colHits += 1, colSumY += y
+                }
+                y += 1
+            }
+            if (colHits > 0) {
+                inCluster := true
+                gap := 0
+                sumX += x * colHits, sumY += colSumY, hits += colHits
+            } else if inCluster {
+                gap += 1
+                if (gap >= 4)
+                    break
+            }
+            x += 1
+        }
+        if (hits >= 18) {
+            ax := (rx + sumX / hits - rect.x) / rect.w
+            ay := (ry + sumY / hits - rect.y) / rect.h
+            if (ax >= 0.30 && ax <= 0.50 && ay >= 0.30 && ay <= 0.36)
+                return {x: Round(ax, 4), y: Round(ay, 4), src: "auto"}
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+    return fallback
+}
+
+PdStkEnsureFrozenSelected(stkCfg) {
+    txt := PdStkReadBannerText()
+    if RegExMatch(txt, "i)fr[o0]z[e3]n")
+        return true
+    if (Trim(txt) = "") {
+        Nap(250)
+        txt := PdStkReadBannerText()
+        if RegExMatch(txt, "i)fr[o0]z[e3]n")
+            return true
+    }
+    maxClicks := stkCfg.maxArrowClicks
+    startTxt := txt != "" ? txt : "<blank>"
+    Loop maxClicks {
+        arrow := PdStkFindLeftArrow(stkCfg)
+        LogLine(Format("Stockings: banner [{}] != Frozen. Clicking <- {}/{} ({}) at ({:.4f}, {:.4f}).", txt != "" ? txt : "<blank>", A_Index, maxClicks, arrow.src, arrow.x, arrow.y))
+        PdClickFrac(arrow.x, arrow.y)
+        Nap(420)
+        txt := PdStkReadBannerText()
+        if RegExMatch(txt, "i)fr[o0]z[e3]n") {
+            LogLine("Stockings: confirmed Frozen Stocking after " A_Index " left click(s).")
+            try Webhook.Event("StockingsArrowFix", "Stockings: Corrected to Frozen", Format("Saw '{}', clicked <- {} time(s), confirmed '{}'.", startTxt, A_Index, txt), 0x3498DB, false, 15)
+            return true
+        }
+        if (Trim(txt) = "") {
+            Nap(250)
+            txt := PdStkReadBannerText()
+            if RegExMatch(txt, "i)fr[o0]z[e3]n") {
+                try Webhook.Event("StockingsArrowFix", "Stockings: Corrected to Frozen", Format("Saw '{}', clicked <- {} time(s), confirmed '{}'.", startTxt, A_Index, txt), 0x3498DB, false, 15)
+                return true
+            }
+        }
+    }
+    LogLine("ERROR: Still not Frozen Stocking after " maxClicks " left clicks (last [" txt "]) — refusing to open.")
+    try Webhook.Event("StockingsRefused", "Stockings: Refused non-Frozen!", Format("Started on '{}', hit <- {} time(s), last read '{}'.", startTxt, maxClicks, txt != "" ? txt : "<blank>"), 0xED4245, true, 0, true)
+    return false
+}
+
+PdStkClickOpenRow() {
+    hit := PdStkFindOpenButton()
+    if hit {
+        LogLine(Format("Stockings: found Open ({}) at ({:.4f}, {:.4f}).", hit.src, hit.x, hit.y))
+        PdClickFrac(hit.x, hit.y)
+        return true
+    }
+    thumbBefore := PdStkFindScrollbarThumb()
+    PdStkMoveWiggle(0.48, 0.50)
+    Loop 5 {
+        Click "WheelDown"
+        Nap(35)
+    }
+    Nap(180)
+    hit := PdStkFindOpenButton()
+    if hit {
+        LogLine(Format("Stockings: found Open ({}) at ({:.4f}, {:.4f}) after wheel scroll.", hit.src, hit.x, hit.y))
+        PdClickFrac(hit.x, hit.y)
+        return true
+    }
+    thumbAfter := PdStkFindScrollbarThumb()
+    if (thumbBefore && thumbAfter && thumbAfter.y > thumbBefore.y + 0.015) {
+        Loop 4 {
+            if !PdStkIsRemoteMachinesOpen() {
+                Nap(200)
+                if !PdStkIsRemoteMachinesOpen()
+                    return false
+            }
+            PdStkMoveWiggle(0.48, 0.50)
+            Loop 5 {
+                Click "WheelDown"
+                Nap(40)
+            }
+            Nap(220)
+            hit := PdStkFindOpenButton()
+            if hit {
+                LogLine(Format("Stockings: found Open ({}) at ({:.4f}, {:.4f}) after wheel {}.", hit.src, hit.x, hit.y, A_Index))
+                PdClickFrac(hit.x, hit.y)
+                return true
+            }
+        }
+    }
+    if !PdStkIsRemoteMachinesOpen() {
+        Nap(200)
+        if !PdStkIsRemoteMachinesOpen()
+            return false
+    }
+    thumb := PdStkFindScrollbarThumb()
+    if thumb {
+        LogLine(Format("Stockings: dragging scrollbar thumb ({:.4f}, {:.4f}) -> 0.675.", thumb.x, thumb.y))
+        PdStkDragClientFrac(thumb.x, thumb.y, thumb.x, 0.675, 10)
+        Nap(280)
+        hit := PdStkFindOpenButton()
+        if hit {
+            LogLine(Format("Stockings: found Open ({}) at ({:.4f}, {:.4f}) after scrollbar drag.", hit.src, hit.x, hit.y))
+            PdClickFrac(hit.x, hit.y)
+            return true
+        }
+        thumb2 := PdStkFindScrollbarThumb()
+        if (thumb2 && thumb2.y < 0.61) {
+            PdStkDragClientFrac(thumb2.x, thumb2.y, thumb2.x, 0.690, 10)
+            Nap(280)
+            hit := PdStkFindOpenButton()
+            if hit {
+                LogLine(Format("Stockings: found Open ({}) at ({:.4f}, {:.4f}) after 2nd scrollbar drag.", hit.src, hit.x, hit.y))
+                PdClickFrac(hit.x, hit.y)
+                return true
+            }
+        }
+    }
+    LogLine("WARNING: Could not locate Stockings row in Remote Machines.")
+    return false
+}
+
+PdStkEnsureOpening(&stkCfgOut := 0) {
+    stkCfg := PdLoadStockingsSettings()
+    stkCfgOut := stkCfg
+    EnsureRobloxFocus()
+
+    if PdStkIsStopOpeningVisible(false) {
+        if PdStkIsModalOpen()
+            PdStkCloseModal(true)
+        if PdStkIsRemoteMachinesOpen()
+            PdStkCloseRemoteMachines(stkCfg, true)
+        return "opened"
+    }
+
+    if !PdStkIsModalOpen() {
+        if !PdStkIsRemoteMachinesOpen() {
+            openedRemote := false
+            Loop 3 {
+                LogLine(Format("Stockings: clicking Remote button at ({:.4f}, {:.4f})...", stkCfg.remoteBtnX, stkCfg.remoteBtnY))
+                PdClickFrac(stkCfg.remoteBtnX, stkCfg.remoteBtnY)
+                tEnd := ActiveMs() + 1400
+                while (ActiveMs() < tEnd) {
+                    Nap(80)
+                    if PdStkIsRemoteMachinesOpen() {
+                        openedRemote := true
+                        break
+                    }
+                }
+                if openedRemote
+                    break
+            }
+            if !openedRemote {
+                LogLine("WARNING: Could not open Remote Machines while farming Snow.")
+                return "no_remote"
+            }
+        }
+        if !PdStkIsEventTabActive() {
+            Loop 2 {
+                LogLine(Format("Stockings: clicking Event tab at ({:.4f}, {:.4f})...", stkCfg.eventTabX, stkCfg.eventTabY))
+                PdClickFrac(stkCfg.eventTabX, stkCfg.eventTabY)
+                Nap(250)
+                if PdStkIsEventTabActive()
+                    break
+            }
+        }
+        if !PdStkClickOpenRow() {
+            PdStkCloseRemoteMachines(stkCfg)
+            return "no_row"
+        }
+        tModal := ActiveMs() + 2500
+        sawModal := false
+        while (ActiveMs() < tModal) {
+            if PdStkIsModalOpen() {
+                Nap(120)
+                sawModal := true
+                break
+            }
+            Nap(60)
+        }
+        if !sawModal {
+            LogLine("WARNING: Stockings modal did not open after clicking Open.")
+            CaptureFrame("snow_stk_modal_miss")
+            FlushFrames()
+            PdStkCloseRemoteMachines(stkCfg)
+            return "no_modal"
+        }
+    }
+
+    if !PdStkEnsureFrozenSelected(stkCfg) {
+        PdStkCloseModal(true)
+        PdStkCloseRemoteMachines(stkCfg)
+        return "refused"
+    }
+
+    if stkCfg.openAll {
+        hit := PdFindColorCenter(0.502, 0.618, 0.145, 0.068, (rc, gc, bc) => (rc >= 215 && gc >= 165 && bc <= 85), 150)
+        bx := hit ? hit.x : 0.5713, by := hit ? hit.y : 0.6495
+        LogLine(Format("Stockings: clicking Open All ({}) at ({:.4f}, {:.4f})...", hit ? "auto" : "fallback", bx, by))
+        PdClickFrac(bx, by)
+        started := false
+        tEnd := ActiveMs() + 2200
+        while (ActiveMs() < tEnd) {
+            if PdStkIsStopOpeningVisible(true) {
+                started := true
+                break
+            }
+            Nap(60)
+        }
+        if !started
+            started := PdStkIsStopOpeningVisible(false)
+        if !started {
+            LogLine("WARNING: Stockings Open All did not start (probably not enough stockings/coins yet) — retrying in " stkCfg.retrySec "s.")
+            try Webhook.Event("StockingsNoStart", "Stockings: Open All did not start", "'Stop Opening' never appeared while farming Snow (probably not enough coins yet).", 0xFAA61A, false, 120)
+            PdStkCloseModal(true)
+            PdStkCloseRemoteMachines(stkCfg)
+            return "no_start"
+        }
+    } else {
+        hit := PdFindColorCenter(0.356, 0.618, 0.145, 0.068, (rc, gc, bc) => (gc >= 195 && bc <= 95 && rc >= 90 && rc <= 195), 150)
+        bx := hit ? hit.x : 0.4275, by := hit ? hit.y : 0.6529
+        LogLine(Format("Stockings: clicking Open 1 ({}) at ({:.4f}, {:.4f})...", hit ? "auto" : "fallback", bx, by))
+        PdClickFrac(bx, by)
+        Nap(500)
+    }
+
+    if PdStkIsModalOpen()
+        PdStkCloseModal(true)
+    if PdStkIsRemoteMachinesOpen()
+        PdStkCloseRemoteMachines(stkCfg, true)
+
+    LogLine("Stockings: Frozen Stocking opening started alongside Snow farming.")
+    try Webhook.Event("StockingsOpened", "Stockings: Opening started", "Started Frozen Stocking while farming Snow.", 0x3BA55D, false, 60)
+    return stkCfg.openAll ? "opened" : "single"
+}
+
 ReturnToEgg(skipFirstTp := false) {
     Loop 3 {
         if !(skipFirstTp && A_Index = 1)
@@ -1555,6 +2368,11 @@ TestEgg() {
     if (Cfg.idleMode = "snow") {
         Note("Snow test started (F7)...")
         ReturnToSnow()
+        Cfg.snowStockings := IniRead(IniPath(), "idle", "SnowStockings", Cfg.snowStockings) != "0"
+        if Cfg.snowStockings {
+            stkCfg := 0
+            PdStkEnsureOpening(&stkCfg)
+        }
         Note("Snow test complete.", 4000)
         return
     }
@@ -4294,6 +5112,7 @@ LoadSettings() {
         ["game", "windowW", "WindowW", 1024],
         ["game", "windowH", "WindowH", 768],
         ["idle", "idleMode", "Mode", "egg"],
+        ["idle", "snowStockings", "SnowStockings", 1],
         ["idle", "snowBtnX", "SnowBtnX", 0.6336],
         ["idle", "snowBtnY", "SnowBtnY", 0.4315],
         ["idle", "snowWalkRightMs", "SnowWalkRightMs", 1100],
