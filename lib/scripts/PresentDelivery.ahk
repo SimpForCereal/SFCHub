@@ -12,7 +12,7 @@ PD_Init() {
     Cfg := LoadSettings()
     Data := BuildMapData()
     Net := BuildNetwork()
-    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map()}
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map(), rowAlts: Map(), triedAlts: Map()}
     PruneFailedOcrDirs()
     SetTimer PruneFailedOcrDirs, 900000
 }
@@ -115,7 +115,7 @@ HourlyRun() {
     Loop {
         ResetLog()
         PruneFailedOcrDirs()
-        LogLine("Starting new run. [digit-fix v4]")
+        LogLine("Starting new run. [row-height v7]")
         Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
         St.paused := false
         St.consecFails := 0
@@ -129,6 +129,8 @@ HourlyRun() {
         St.emptyHour := ""
         St.lastRawHouses := 0
         St.houseFails := Map()
+        St.rowAlts := Map()
+        St.triedAlts := Map()
         St.lastDiscCheck := NowMs()
         cycleHour := HourKey()
         succeeded := false
@@ -193,12 +195,12 @@ HourlyRun() {
             confirmedEmpty := succeeded
             if !succeeded {
                 noProgress := 0
-                Loop 6 {
-                    if (noProgress >= 3)
+                Loop 12 {
+                    if (noProgress >= 5)
                         break
                     stStatus := ""
                     try {
-                        Note("Checking the gift station before returning to the egg (try " (noProgress + 1) "/3)...", 0)
+                        Note("Checking the gift station before returning to the egg (try " (noProgress + 1) "/5)...", 0)
                         stStatus := CheckGiftStation()
                     } catch StopRun {
                         throw StopRun()
@@ -207,10 +209,10 @@ HourlyRun() {
                         break
                     } catch Error as chkErr {
                         noProgress += 1
-                        Note("Gift station check failed (" noProgress "/3): " chkErr.Message, 0)
+                        Note("Gift station check failed (" noProgress "/5): " chkErr.Message, 0)
                         ReleaseAll()
                         FlushFrames()
-                        if (noProgress < 3) {
+                        if (noProgress < 5) {
                             St.pos := 0
                             try RecoverWalkAndTeleport(noProgress)
                             catch StopRun {
@@ -233,11 +235,10 @@ HourlyRun() {
                         confirmedEmpty := true
                         break
                     }
-                    if (stStatus = "list" || stStatus = "has_gifts") {
+                    if (stStatus = "list") {
                         beforeDeliv := St.delivered
                         Note("Presents found at gift station - resuming delivery cycle.")
-                        if (stStatus = "has_gifts")
-                            St.pos := 0
+                        St.houseFails := Map()    ; fresh attempt: do not abort on the first miss
                         try {
                             FullRun(false)
                             succeeded := true
@@ -253,11 +254,6 @@ HourlyRun() {
                             SoundBeep 400, 500
                             ReleaseAll()
                             FlushFrames()
-                            if (runErr is OcrError && St.delivered <= beforeDeliv) {
-                                LogLine("ERROR: OCR issue persisted after checking gift station - stopping retry loop (staying off egg).")
-                                noProgress := 3
-                                break
-                            }
                             if (St.delivered > beforeDeliv)
                                 noProgress := 0
                             else
@@ -265,9 +261,9 @@ HourlyRun() {
                         }
                     } else {
                         noProgress += 1
-                        Note("Gift station status unclear (" stStatus ", " noProgress "/3) - retrying check.", 0)
+                        Note("Gift station status unclear (" stStatus ", " noProgress "/5) - retrying check.", 0)
                     }
-                    if (noProgress < 3) {
+                    if (noProgress < 5) {
                         St.pos := 0
                         try RecoverWalkAndTeleport(noProgress)
                         catch StopRun {
@@ -530,58 +526,77 @@ StationRingBias() {
     return 0
 }
 
-SearchStationRing() {
-    St.cachedList := 0
+; One look at the station. The "no gifts" toast is read FIRST because it can fade while the list OCR runs.
+LookAtStation() {
+    toastEmpty := NoGiftsLeft(true)
     list := ReadList()
     if list.Count {
         St.cachedList := list
         return "list"
     }
-    if NoGiftsLeft(true)
-        return "empty"
-    ; small search around the circle, steering toward the cyan ring first if visible off-center
-    bias := StationRingBias()
-    steps := (bias < 0)
-        ? [[-8, 0], [0, -8], [16, 0], [0, 16], [-16, 0], [8, -8]]
-        : [[8, 0], [0, -8], [-16, 0], [0, 16], [16, 0], [-8, -8]]
-    offX := 0, offY := 0
-    for step in steps {
-        Move(step[1], step[2], false, "find_station")
-        offX += step[1], offY += step[2]
+    return (toastEmpty || NoGiftsLeft(true)) ? "empty" : ""
+}
+
+SearchStationRing(maxSpots := 13) {
+    St.cachedList := 0
+    if (res := LookAtStation())
+        return res
+    ; sweep outward around the expected spot, trying the side with more visible cyan ring first
+    side := StationRingBias() < 0 ? -1 : 1
+    spots := [[8, 0], [8, -9], [-8, -9], [-8, 9], [9, 9], [19, 0], [19, -18], [0, -19], [-19, -18], [-20, 0], [-19, 18], [0, 19], [19, 18]]
+    curX := 0, curY := 0
+    for spot in spots {
+        if (A_Index > maxSpots)
+            break
+        Move(spot[1] * side - curX, spot[2] - curY, false, "find_station")
+        curX := spot[1] * side, curY := spot[2]
         Hold([])
         Nap(100)
-        list := ReadList()
-        if list.Count {
-            if (offX != 0 || offY != 0)
-                Move(-offX, -offY, false, "station_center"), Hold([])
-            St.cachedList := list
-            return "list"
-        }
-        if NoGiftsLeft(true) {
-            if (offX != 0 || offY != 0)
-                Move(-offX, -offY, false, "station_center"), Hold([])
-            return "empty"
-        }
+        ; stay where the station answered: that is a better position fix than walking back
+        if (res := LookAtStation())
+            return res
     }
-    if NoGiftsLeft(false) {
-        if (offX != 0 || offY != 0)
-            Move(-offX, -offY, false, "station_center"), Hold([])
-        return "empty"
+    return NoGiftsLeft(false) ? "empty" : "miss"
+}
+
+; Walks to the station until it actually answers (list or "no gifts"). Returns "list", "empty", "unreadable" or "miss".
+GoToStation() {
+    Loop 3 {
+        attempt := A_Index
+        walkBack := (attempt = 1 && St.pos && St.pos != Net.spawn
+            && Dist(St.pos, Net.station) < Cfg.tpPx + Dist(Net.spawn, Net.station))
+        if walkBack {
+            Note("Walking back to the gift station")
+            WalkRoute(St.pos, Net.station)
+        } else {
+            if (St.pos != Net.spawn)
+                Teleport()
+            if (attempt = 3) {
+                ; a wrong walk speed is the usual cause of a miss, so make sure the axe is really out
+                St.axeEquipped := false
+                EquipAxe()
+            }
+            Note("Walking to the gift station (try " attempt "/3)")
+            WalkStationFromSpawn()
+        }
+        St.pos := Net.station
+        Nap(250)
+        res := SearchStationRing(walkBack ? 5 : 13)    ; short sweep on the walk-first try, teleport sooner
+        if (res != "miss")
+            return res
+        St.pos := 0    ; position unknown: forces a teleport on the next try
+        if (St.lastRawHouses > 0)
+            return "unreadable"
+        LogLine("Gift station did not answer (try " attempt "/3).")
+        if (attempt = 2 && Cfg.speed >= 43)
+            WarnNoAxe("Missed the gift station twice.")
     }
     return "miss"
 }
 
 CheckGiftStation() {
-    if (St.pos != Net.spawn)
-        Teleport()
-    Note("Walking to the gift station to check for presents")
-    WalkStationFromSpawn()
-    St.pos := Net.station
-    Nap(100)
-    res := SearchStationRing()
-    if (res != "miss")
-        return res
-    return (St.lastRawHouses > 0) ? "unreadable" : "has_gifts"
+    St.pos := 0    ; after an error the stored position cannot be trusted
+    return GoToStation()
 }
 
 ; Returns true once a delivery list is on screen, false when the station is empty.
@@ -602,36 +617,17 @@ PickUp() {
             return true
         }
         if (St.lastRawHouses > 0)
-            throw OcrError("Delivery list still shows unreadable house row(s) - check lib\logs\delivery_log.txt.")
+            throw OcrError("Delivery list still shows unreadable house row(s) - check lib\\logs\\delivery_log.txt.")
     }
-    Loop 3 {
-        station := Net.station
-        if (A_Index = 1 && St.pos && St.pos != Net.spawn && Dist(St.pos, station) < Cfg.tpPx + Dist(Net.spawn, station)) {
-            Note("Walking back to the gift station")
-            WalkRoute(St.pos, station)
-        } else {
-            if (St.pos != Net.spawn)
-                Teleport()
-            Note("Walking to the gift station")
-            WalkStationFromSpawn()
-        }
-        St.pos := station
-        Nap(100)
-        res := SearchStationRing()
-        if (res = "list")
-            return true
-        if (res = "empty") {
-            St.stationEmpty := true
-            return false
-        }
-        if (St.lastRawHouses > 0)
-            throw OcrError("Delivery list still shows unreadable house row(s) at station - check lib\logs\delivery_log.txt.")
-        if (A_Index = 1 && res = "miss" && Cfg.speed >= 43)
-            WarnNoAxe("Missed gift station circle (walked too short).")
-        St.pos := 0    ; position unknown: forces a teleport on the next try
+    res := GoToStation()
+    if (res = "list")
+        return true
+    if (res = "empty") {
+        St.stationEmpty := true
+        return false
     }
-    if (Cfg.speed >= 43)
-        WarnNoAxe("Could not find the gift station.")
+    if (res = "unreadable")
+        throw OcrError("Delivery list still shows unreadable house row(s) at station - check lib\\logs\\delivery_log.txt.")
     throw Error("Could not find the gift station.")
 }
 
@@ -672,23 +668,14 @@ DeliverAll(initialList := 0) {
                 ; retry from a fresh, known position via teleport (DeliverTo teleports when forceTp=true)
                 res := DeliverTo(house, remaining, true, walkFailed)
                 if !res.done {
-                    ; the game did not accept this house: try its known OCR look-alike
-                    static lookAlike := Map(12, 32, 16, 36, 1, 14, 10, 8)
-                    alt := lookAlike.Has(house) ? lookAlike[house] : 0
-                    if (alt && Data.houses.Has(alt) && !remaining.Has(alt)) {
-                        LogLine("House #" house " missed twice - trying look-alike #" alt)
-                        res := DeliverTo(alt, 0, false, walkFailed)
-                        if (res.done && !CheckHouseStillOnList(house)) {
-                            LogLine("Delivered at #" alt " - OCR had misread it as #" house)
-                            St.consecFails := 0
-                            St.delivered += count
-                            remaining.Delete(house)
-                            continue
-                        }
-                        LogLine("Look-alike #" alt " was not confirmed either (reached=" (res.done ? 1 : 0) ")")
-                    } else {
-                        why := !alt ? "none listed for this number" : !Data.houses.Has(alt) ? "#" alt " is not in the map data" : "#" alt " is already on the list"
-                        LogLine("No look-alike tried for #" house ": " why)
+                    ; the game did not accept this house: the number was probably misread, so try likely alternatives
+                    SaveFailedOcr("house_rejected", "House #" house, St.lastListTrace, true)
+                    if (alt := TryAlternates(house, remaining, walkFailed)) {
+                        LogLine("Delivered at #" alt " - OCR had misread it as #" house)
+                        St.consecFails := 0
+                        St.delivered += count
+                        remaining.Delete(house)
+                        continue
                     }
                     St.consecFails += 1
                     if (St.consecFails >= 2 && Cfg.speed >= 43)
@@ -713,6 +700,83 @@ DeliverAll(initialList := 0) {
     }
     if ReadList().Count
         throw Error("Some houses are still on the list after several rounds.")
+}
+
+; Houses that "read" could really be, best guess first. The list is sorted by house number,
+; so a candidate has to fit between the neighbouring rows.
+AlternateHouses(read, remaining) {
+    static swaps := Map(0, [8, 6], 1, [2, 7, 3, 4], 2, [1, 3, 7], 3, [8, 1, 2, 5, 9], 4, [1],
+        5, [6, 8, 3, 9], 6, [5, 8], 7, [1, 2], 8, [3, 6, 9, 0, 5], 9, [8, 5, 3])
+    static known := Map(1, 14, 10, 8, 12, 32, 16, 36)
+    low := 0, high := 1000
+    for h in remaining {
+        if (h < read && h > low)
+            low := h
+        if (h > read && h < high)
+            high := h
+    }
+    out := [], seen := Map()
+    Consider(c) {
+        if (c > low && c < high && c != read && Data.houses.Has(c) && !remaining.Has(c) && !seen.Has(c))
+            seen[c] := true, out.Push(c)
+    }
+    ; 1. numbers that other OCR passes actually saw on this row
+    if St.rowAlts.Has(read)
+        for c in St.rowAlts[read]
+            Consider(c)
+    if known.Has(read)
+        Consider(known[read])
+    ; 2. one look-alike digit swapped (ones and tens in turn)
+    ones := Mod(read, 10), tens := read // 10
+    Loop 5 {
+        if (A_Index <= swaps[ones].Length)
+            Consider(tens * 10 + swaps[ones][A_Index])
+        if (tens && A_Index <= swaps[tens].Length)
+            Consider(swaps[tens][A_Index] * 10 + ones)
+    }
+    ; 3. a lost leading digit
+    if !tens
+        for t in [1, 2, 3]
+            Consider(t * 10 + ones)
+    return out
+}
+
+; Delivers to up to 4 alternatives. Returns the house that took the gift, or 0.
+TryAlternates(house, remaining, walkFailed) {
+    if !St.triedAlts.Has(house)
+        St.triedAlts[house] := Map()
+    tried := St.triedAlts[house]
+    candidates := AlternateHouses(house, remaining)
+    fresh := []
+    for c in candidates
+        if !tried.Has(c)
+            fresh.Push(c)
+    if !fresh.Length
+        tried.Clear(), fresh := candidates
+    for alt in fresh {
+        if (A_Index > 4)
+            break
+        tried[alt] := true
+        LogLine("House #" house " was rejected - trying #" alt)
+        rows := CountListRows(&sawTitle, &sawBorder)
+        rowsBefore := (sawTitle && sawBorder) ? rows : St.lastRawHouses
+        res := DeliverTo(alt, 0, false, walkFailed)
+        ; a wrong house is never on the list, so demand real proof: the toast or one row fewer
+        if (res.done) {
+            proof := ReadDeliveredToast(alt)
+            if !proof {
+                list := ReadList()
+                if (rowsBefore > 1)
+                    proof := list.Count && St.lastRawHouses = rowsBefore - 1 && !list.Has(house)
+                else
+                    proof := !list.Count && St.lastRawHouses = 0
+            }
+            if proof
+                return alt
+        }
+        ReadList()    ; restore the row count after a rejected try
+    }
+    return 0
 }
 
 DeliverTo(house, remaining := 0, forceTp := false, walkFailed := 0) {
@@ -2500,6 +2564,12 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
         }
         if (inBand && bh - rStart >= 4)
             bands.Push([rStart, bh - 1])
+        ; A faint top pixel row can drop out of a band. Digit widths are measured relative to row
+        ; height, so a 6px row made a single "8" look two digits wide (and it became #10).
+        fullRow := Round(r.h * 7 / 768)
+        for b in bands
+            if (b[2] - b[1] + 1 < fullRow)
+                b[1] := Max(0, b[2] - fullRow + 1)
         baseScale := 4 * 1080 / r.h
         rowInfo := []
         earlyStop := false
@@ -2713,6 +2783,13 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                     info.via := "shape"
             }
             rowInfo.Push(info)
+            if (info.house > 0) {
+                others := []
+                for k, _ in info.votes
+                    if (k != info.house)
+                        others.Push(k)
+                St.rowAlts[info.house] := others
+            }
             if (stopAtHouse > 0 && info.house = stopAtHouse) {
                 earlyStop := true
                 break
@@ -2777,6 +2854,9 @@ ExtractHouseTokenForRevote(rawText) {
 }
 
 ScoreTokenAgainstHouse(tok, house) {
+    ; there is no house 0: a lone "0" is nearly always an 8 whose middle bar was lost
+    if (tok = "0")
+        return house = 8 ? 3 : (house = 6 || house = 9 || Mod(house, 10) = 0) ? 1 : 0
     hs := String(house)
     if (tok = hs)
         return 5
@@ -4066,8 +4146,8 @@ PruneFailedOcrDirs(maxAgeHours := 8) {
     }
 }
 
-SaveFailedOcr(reason, thoughtHouses := "", rawTrace := "") {
-    if !Cfg.traceOcrFail
+SaveFailedOcr(reason, thoughtHouses := "", rawTrace := "", force := false) {
+    if (!force && !Cfg.traceOcrFail)
         return
     PruneFailedOcrDirs()
     try {
