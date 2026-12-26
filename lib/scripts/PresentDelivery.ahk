@@ -111,11 +111,11 @@ class ReconnectedRun extends Error {
 }
 
 HourlyRun() {
-    atEgg := true
+    idleLoc := NormalizeIdleMode(Cfg.idleMode)
     Loop {
         ResetLog()
         PruneFailedOcrDirs()
-        LogLine("Starting new run. [row-height v7]")
+        LogLine("Starting new run. [row-height v7 | idle=" idleLoc "]")
         Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
         St.paused := false
         St.consecFails := 0
@@ -139,7 +139,7 @@ HourlyRun() {
         try {
             Loop 4 {    ; initial attempt + up to 3 walk-around & teleport retries
                 try {
-                    FullRun(atEgg)
+                    FullRun(idleLoc)
                     succeeded := true
                     break
                 } catch StopRun {
@@ -172,7 +172,7 @@ HourlyRun() {
                     }
                     if (A_Index >= 4)
                         break
-                    atEgg := false
+                    idleLoc := ""
                     St.pos := 0
                     try RecoverWalkAndTeleport(A_Index)
                     catch StopRun {
@@ -187,7 +187,7 @@ HourlyRun() {
                 }
             }
             if reconnected {
-                atEgg := false
+                idleLoc := ""
                 St.pos := 0
                 St.zoomed := false
                 continue
@@ -199,8 +199,9 @@ HourlyRun() {
                     if (noProgress >= 5)
                         break
                     stStatus := ""
+                    targetLbl := IdleLabel()
                     try {
-                        Note("Checking the gift station before returning to the egg (try " (noProgress + 1) "/5)...", 0)
+                        Note("Checking the gift station before returning to " targetLbl " (try " (noProgress + 1) "/5)...", 0)
                         stStatus := CheckGiftStation()
                     } catch StopRun {
                         throw StopRun()
@@ -228,7 +229,7 @@ HourlyRun() {
                         continue
                     }
                     if (stStatus = "empty") {
-                        Note("Gift station is empty - returning to egg.")
+                        Note("Gift station is empty - going to " IdleLabel() ".")
                         Webhook.Event("Empty", "No gifts left", "The gift station is empty. Delivered " St.delivered " gifts this run in " FmtDuration(ActiveMs() - St.cycleT0) ".", 0x5865F2, true, 120)
                         St.stationEmpty := true
                         St.emptyHour := HourKey()
@@ -240,7 +241,7 @@ HourlyRun() {
                         Note("Presents found at gift station - resuming delivery cycle.")
                         St.houseFails := Map()    ; fresh attempt: do not abort on the first miss
                         try {
-                            FullRun(false)
+                            FullRun("")
                             succeeded := true
                             confirmedEmpty := true
                             break
@@ -278,23 +279,24 @@ HourlyRun() {
                     }
                 }
                 if reconnected {
-                    atEgg := false
+                    idleLoc := ""
                     St.pos := 0
                     St.zoomed := false
                     continue
                 }
                 if !confirmedEmpty {
-                    ; never stay off the egg: could not confirm the station, so go hatch anyway and retry next hour
-                    Note("Could not confirm the gift station is empty - going to the egg anyway.", 0)
-                    Webhook.Event("Warn", "Gift station not confirmed empty", "Could not confirm it after several checks. Going to the egg anyway; the next hourly run will check again.", 0xFAA61A, true, 300)
+                    ; never stay off the idle spot: could not confirm the station, so go idle anyway and retry next hour
+                    targetLbl := IdleLabel()
+                    Note("Could not confirm the gift station is empty - going to " targetLbl " anyway.", 0)
+                    Webhook.Event("Warn", "Gift station not confirmed empty", "Could not confirm it after several checks. Going to " targetLbl " anyway; the next hourly run will check again.", 0xFAA61A, true, 300)
                 }
                 if !succeeded {
                     ReleaseAll()
-                    ; keep trying to reach the egg until it works (stop key, reconnect, or the next hour interrupts)
+                    ; keep trying to reach the idle spot until it works (stop key, reconnect, or the next hour interrupts)
                     Loop {
+                        targetLbl := IdleLabel()
                         try {
-                            ReturnToEgg()
-                            atEgg := true
+                            idleLoc := ReturnToIdle()
                             St.lastSummary := FinishRunSummary(ActiveMs() - St.cycleT0, confirmedEmpty ? " (after recovery)" : " (station unconfirmed)")
                             break
                         } catch StopRun {
@@ -302,9 +304,9 @@ HourlyRun() {
                         } catch ReconnectedRun {
                             reconnected := true
                             break
-                        } catch Error as eggErr {
-                            Note("Return to egg failed (try " A_Index "): " eggErr.Message " - trying again.", 0)
-                            atEgg := false
+                        } catch Error as idleErr {
+                            Note("Return to " targetLbl " failed (try " A_Index "): " idleErr.Message " - trying again.", 0)
+                            idleLoc := ""
                             ReleaseAll()
                         }
                         if (HourKey() != cycleHour) {
@@ -326,21 +328,21 @@ HourlyRun() {
                     }
                     ReleaseAll()
                 } else {
-                    atEgg := true
+                    idleLoc := NormalizeIdleMode(Cfg.idleMode)
                 }
                 if reconnected {
-                    atEgg := false
+                    idleLoc := ""
                     St.pos := 0
                     St.zoomed := false
                     continue
                 }
             } else {
-                atEgg := true
+                idleLoc := NormalizeIdleMode(Cfg.idleMode)
             }
             doneHour := St.emptyHour != "" ? St.emptyHour : HourKey()
-            WaitForNextHour(doneHour, atEgg, St.lastSummary)
+            WaitForNextHour(doneHour, idleLoc, St.lastSummary)
         } catch ReconnectedRun {
-            atEgg := false
+            idleLoc := ""
             St.pos := 0
             St.zoomed := false
             continue
@@ -377,7 +379,9 @@ SecondsUntilNextHour(doneHour) {
     return (59 - Integer(A_Min)) * 60 + (65 - Integer(A_Sec))
 }
 
-WaitForNextHour(doneHour, atEgg := true, summary := "") {
+WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
+    loc := IsInteger(idleLoc) ? (idleLoc ? "egg" : "") : StrLower(Trim(String(idleLoc)))
+    atIdle := (loc = "egg" || loc = "snow")
     rem := SecondsUntilNextHour(doneHour)
     nextHourUtc := ScriptRunner.NowUtc() + rem
     ScriptRunner.SetScriptBusy("present_delivery", false, nextHourUtc)
@@ -390,7 +394,7 @@ WaitForNextHour(doneHour, atEgg := true, summary := "") {
             ScriptRunner.WaitForGuard(30000, () => St.stop)
         }
     }
-    locLabel := atEgg ? "at egg" : "off egg"
+    locLabel := (loc = "snow") ? "at snow" : (loc = "egg") ? "at egg" : "off idle"
     Note(Format("Hourly wait: {} until top of next hour (~{}m {}s). {} to stop.", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 5000)
     lastTip := 0
     lastJump := NowMs()
@@ -405,18 +409,18 @@ WaitForNextHour(doneHour, atEgg := true, summary := "") {
             return
         }
         now := NowMs()
-        if (atEgg && !ScriptRunner.IsRunning("session_guard") && now - lastJump >= 600000) {
+        if (atIdle && !ScriptRunner.IsRunning("session_guard") && now - lastJump >= 600000) {
             lastJump := now
             FocusGame()
             Tap("Space")
-            LogLine("Anti-idle jump (at egg).")
+            LogLine("Anti-idle jump (" locLabel ").")
         }
         if (now - lastTip >= 15000) {
             rem := SecondsUntilNextHour(doneHour)
             ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left) - {} to stop", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 10, 10
             lastTip := now
         }
-        if (atEgg && !ScriptRunner.IsGuardActive())
+        if (loc = "egg" && !ScriptRunner.IsGuardActive())
             Webhook.WatchHatch()
         Nap(1000)
     }
@@ -436,11 +440,22 @@ FinishRunSummary(elapsedMs, tag := "") {
     return Format("Last: {} gifts in {}{}", St.delivered, dur, pace)
 }
 
-FullRun(atEgg := true) {
+FullRun(idleLoc := "egg") {
+    loc := IsInteger(idleLoc) ? (idleLoc ? NormalizeIdleMode(Cfg.idleMode) : "") : StrLower(Trim(String(idleLoc)))
     St.stationEmpty := false
     EnsureRobloxFocus()    ; must come first: reading the screen needs Roblox in front
     CloseTabList()    ; an open player list hides the teleport menu
-    if atEgg {
+    if (loc = "snow") {
+        St.delivered := 0
+        St.pos := 0
+        St.axeEquipped := false
+        ; Farming snow allows opening Teleport directly; teleport twice so snow walkspeed clears cleanly
+        Note("Leaving Snow: teleport 1/2 to Christmas Event...")
+        Teleport(true, false)
+        Nap(250)
+        Note("Leaving Snow: teleport 2/2 to Christmas Event...")
+        Teleport(false, false)
+    } else if (loc = "egg") {
         St.delivered := 0
         St.pos := 0
         St.axeEquipped := false
@@ -480,8 +495,8 @@ FullRun(atEgg := true) {
     emptyMs := St.cycleT0 ? (ActiveMs() - St.cycleT0) : (NowMs() - St.runT0)
     Webhook.Event("Empty", "No gifts left", "The gift station is empty. Delivered " St.delivered " gifts this run in " FmtDuration(emptyMs) ".", 0x5865F2, true, 120)
 
-    ; 4. back to the egg and auto-open
-    ReturnToEgg()
+    ; 4. return to configured idle activity (egg auto-open or snow auto-collecting)
+    ReturnToIdle()
     elapsedMs := St.cycleT0 ? (ActiveMs() - St.cycleT0) : (NowMs() - St.runT0)
     St.lastSummary := FinishRunSummary(elapsedMs)
 }
@@ -1180,6 +1195,328 @@ CheckHouseStillOnList(house) {
     return false
 }
 
+IdleLabel() => (NormalizeIdleMode(Cfg.idleMode) = "snow") ? "snow" : "the egg"
+
+ReturnToIdle() {
+    Cfg.idleMode := NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode))
+    if (Cfg.idleMode = "snow") {
+        ReturnToSnow()
+        return "snow"
+    }
+    ReturnToEgg()
+    return "egg"
+}
+
+ReturnToSnow() {
+    TeleportToSnow()
+    StartSnowAutoCollecting()
+}
+
+TeleportToSnow() {
+    Hold([])
+    EnsureRobloxFocus()
+    CloseTabList()
+    EnsureTreePopupClosed()
+    EnsureElfTutelClosed()
+    EnsureClassGuiClosed()
+    Loop 4 {
+        FocusGame()
+        open := MenuOpen()
+        if !open {
+            Tap("t")
+            Nap(420)
+            open := MenuOpen()
+        }
+        if !open && (EnsureTreePopupClosed() || EnsureElfTutelClosed() || EnsureClassGuiClosed()) {
+            Tap("t")
+            Nap(320)
+            open := MenuOpen()
+        }
+        if !open && EggVisible() {
+            LeaveEgg()
+            Tap("t")
+            Nap(350)
+            open := MenuOpen()
+        }
+        if !open {
+            LogLine("Teleport menu did not open for Snow - retrying (" A_Index "/4)...")
+            CaptureFrame("snow_tp_blocked_" A_Index)
+            FlushFrames()
+            Nap(250)
+            continue
+        }
+        CaptureFrame("snow_tp_menu_" A_Index)
+        pos := FindSnowballButton()
+        if !pos
+            pos := {x: Cfg.snowBtnX, y: Cfg.snowBtnY, src: "fallback"}
+        r := GameRect()
+        LogLine(Format("Clicking Snowball teleport ({}) at ({:.4f}, {:.4f})...", pos.src, pos.x, pos.y))
+        ClickAt(r.x + r.w * pos.x, r.y + r.h * pos.y)
+        Nap(Cfg.loadMs)
+        stillOpen := MenuOpen()
+        if stillOpen {
+            Nap(300)
+            stillOpen := MenuOpen()
+        }
+        if !stillOpen {
+            St.pos := 0
+            LogLine("Teleported to Snow zone.")
+            CaptureFrame("snow_after_tp")
+            FlushFrames()
+            return
+        }
+        LogLine("Teleport menu still open after clicking Snowball - retrying (" A_Index "/4)...")
+        CaptureFrame("snow_tp_miss_" A_Index)
+        FlushFrames()
+        Tap("t")
+        Nap(220)
+    }
+    throw Error("Could not confirm teleport to Snow after 4 tries.")
+}
+
+; Finds the Christmas Event green "Teleport" button, then locates the white/ice-blue Snowball icon
+; immediately to the left of the golden Bakery coin icon. Works across resolutions/aspect ratios.
+FindSnowballButton() {
+    if !EnsureGdip()
+        return 0
+    r := GameRect()
+    if (r.w < 200 || r.h < 150)
+        return 0
+    hbm := OCR.CreateHBitmap(r.x, r.y, r.w, r.h, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    try {
+        ; 1) Locate densest lime-green row inside Teleport modal's right side
+        bestY := 0, bestCnt := 0
+        yStart := Round(r.h * 0.34), yEnd := Round(r.h * 0.58)
+        xStart := Round(r.w * 0.48), xEnd := Round(r.w * 0.74)
+        y := yStart
+        while (y < yEnd) {
+            cnt := 0, x := xStart
+            while (x < xEnd) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
+                        cnt += 1
+                }
+                x += 2
+            }
+            if (cnt > bestCnt)
+                bestCnt := cnt, bestY := y
+            y += 2
+        }
+        if (bestCnt < 12)
+            return 0
+
+        ; 2) Find horizontal span of the Teleport button on bestY and its top edge
+        tpL := xEnd, tpR := xStart, x := xStart
+        while (x < xEnd) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", bestY, "uint*", &argb) = 0) {
+                rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95) {
+                    if (x < tpL)
+                        tpL := x
+                    if (x > tpR)
+                        tpR := x
+                }
+            }
+            x += 1
+        }
+        tpW := tpR - tpL
+        if (tpW < 30)
+            return 0
+
+        tpTop := bestY, minTop := Round(r.h * 0.28)
+        while (tpTop > minTop) {
+            cnt := 0, x := tpL
+            while (x <= tpR) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", tpTop, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
+                        cnt += 1
+                }
+                x += 3
+            }
+            if (cnt < 4)
+                break
+            tpTop -= 2
+        }
+
+        ; 3) Locate golden Bakery coin directly above the right half of Teleport button
+        cx0 := Round(tpL + tpW * 0.50), cx1 := tpR + 6
+        cy0 := Max(0, Round(tpTop - r.h * 0.11)), cy1 := tpTop
+        cSumX := 0, cSumY := 0, cHits := 0
+        cMinX := cx1, cMinY := cy1, cMaxY := cy0
+        y := cy0
+        while (y < cy1) {
+            x := cx0
+            while (x < cx1) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc >= 145 && gc >= 85 && gc <= 205 && bc <= 80 && (rc - bc) >= 85) {
+                        cSumX += x, cSumY += y, cHits += 1
+                        if (x < cMinX)
+                            cMinX := x
+                        if (y < cMinY)
+                            cMinY := y
+                        if (y > cMaxY)
+                            cMaxY := y
+                    }
+                }
+                x += 1
+            }
+            y += 1
+        }
+
+        ; 4) Locate white/ice-blue Snowball icon directly to the left of the coin
+        sbX0 := (cHits >= 20) ? Max(tpL, Round(cMinX - tpW * 0.42)) : Round(tpL + tpW * 0.45)
+        sbX1 := (cHits >= 20) ? Max(sbX0 + 4, cMinX - 2) : Round(tpL + tpW * 0.78)
+        sbY0 := (cHits >= 20) ? Max(0, cMinY - 3) : Max(0, Round(tpTop - r.h * 0.055))
+        sbY1 := (cHits >= 20) ? Min(tpTop - 1, cMaxY + 3) : (tpTop - 2)
+        sbSumX := 0, sbSumY := 0, sbHits := 0
+        y := sbY0
+        while (y <= sbY1) {
+            x := sbX0
+            while (x <= sbX1) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc >= 175 && gc >= 205 && bc >= 220)
+                        sbSumX += x, sbSumY += y, sbHits += 1
+                }
+                x += 1
+            }
+            y += 1
+        }
+        if (sbHits >= 20)
+            return {x: Round((sbSumX / sbHits) / r.w, 4), y: Round((sbSumY / sbHits) / r.h, 4), src: "auto"}
+        if (cHits >= 20) {
+            coinCx := cSumX / cHits
+            coinCy := cSumY / cHits
+            return {x: Round((coinCx - tpW * 0.256) / r.w, 4), y: Round(coinCy / r.h, 4), src: "coin-offset"}
+        }
+        return 0
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
+SnowZoneDetected() {
+    r := GameRect()
+    scale := Min(3.0, Max(1.6, 1.8 * 1080 / r.h))
+    btnTxt := ReadAreaSmooth(0.004, 0.195, 0.120, 0.095, scale).Text
+    if RegExMatch(btnTxt, "i)A[uv]t[o0]|C[o0][l1]{2}[e3]ct")
+        return true
+    bagTxt := ReadAreaSmooth(0.36, 0.72, 0.28, 0.09, scale).Text
+    return RegExMatch(bagTxt, "i)Back\s*pack") > 0
+}
+
+; Finds the top-left Auto Collecting button when standing on the snow zone.
+; Sets isActiveGreen := true if the button is already bright green.
+FindSnowAutoCollectButton(&isActiveGreen := false) {
+    isActiveGreen := false
+    r := GameRect()
+    scale := Min(3.0, Max(1.6, 1.8 * 1080 / r.h))
+    btnTxt := ReadAreaSmooth(0.004, 0.195, 0.120, 0.095, scale).Text
+    hasOcr := RegExMatch(btnTxt, "i)A[uv]t[o0]|C[o0][l1]{2}[e3]ct") > 0
+    if !EnsureGdip()
+        return hasOcr ? {x: Cfg.autoCollectX, y: Cfg.autoCollectY, src: "ocr"} : 0
+
+    bx0 := Round(r.x + r.w * 0.006), by0 := Round(r.y + r.h * 0.205)
+    bw := Round(r.w * 0.088), bh := Round(r.h * 0.070)
+    hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return hasOcr ? {x: Cfg.autoCollectX, y: Cfg.autoCollectY, src: "ocr"} : 0
+    try {
+        redHits := 0, rSumX := 0, rSumY := 0
+        greenHits := 0, gSumX := 0, gSumY := 0
+        py := 0
+        while (py < bh) {
+            px := 0
+            while (px < bw) {
+                argb := 0
+                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", px, "int", py, "uint*", &argb) = 0) {
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (rc >= 175 && gc <= 105 && bc <= 125 && (rc - gc) >= 75)
+                        redHits += 1, rSumX += px, rSumY += py
+                    else if (gc >= 165 && rc <= 125 && bc <= 135 && (gc - rc) >= 55)
+                        greenHits += 1, gSumX += px, gSumY += py
+                }
+                px += 2
+            }
+            py += 2
+        }
+        minHits := Max(60, Round((bw * bh) / 140))
+        if (greenHits >= minHits && greenHits > redHits * 2 && hasOcr) {
+            isActiveGreen := true
+            return {x: Round((bx0 - r.x + gSumX / greenHits) / r.w, 4), y: Round((by0 - r.y + gSumY / greenHits) / r.h, 4), src: "green"}
+        }
+        if (redHits >= minHits && hasOcr)
+            return {x: Round((bx0 - r.x + rSumX / redHits) / r.w, 4), y: Round((by0 - r.y + rSumY / redHits) / r.h, 4), src: "auto"}
+        if hasOcr
+            return {x: Cfg.autoCollectX, y: Cfg.autoCollectY, src: "ocr"}
+        return 0
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
+StartSnowAutoCollecting() {
+    Nap(350)
+    if !SnowZoneDetected() {
+        Note("Walking right onto snow...")
+        tWalk := ActiveMs()
+        Hold(["d"])
+        try {
+            Loop {
+                Nap(130)
+                if SnowZoneDetected() {
+                    Nap(150)    ; step firmly onto the snow platform past the border trigger
+                    break
+                }
+                if (ActiveMs() - tWalk >= Cfg.snowWalkRightMs)
+                    break
+            }
+        } finally {
+            Hold([])
+        }
+        Nap(200)
+    }
+    btn := FindSnowAutoCollectButton(&isActiveGreen)
+    if !btn {
+        Loop 2 {
+            Hold(["d"])
+            try Nap(350)
+            finally Hold([])
+            Nap(180)
+            btn := FindSnowAutoCollectButton(&isActiveGreen)
+            if btn
+                break
+        }
+    }
+    if (btn && isActiveGreen) {
+        LogLine("Snow Auto Collecting is already active.")
+        Note("Farming Snow (Auto Collecting active).", 0)
+        return
+    }
+    cx := btn ? btn.x : Cfg.autoCollectX
+    cy := btn ? btn.y : Cfg.autoCollectY
+    src := btn ? btn.src : "fallback"
+    r := GameRect()
+    LogLine(Format("Clicking Snow Auto Collecting ({}) at ({:.4f}, {:.4f})...", src, cx, cy))
+    ClickAt(r.x + r.w * cx, r.y + r.h * cy)
+    Nap(250)
+    CaptureFrame("snow_auto_collect")
+    FlushFrames()
+    Note("Farming Snow (Auto Collecting started).", 0)
+}
+
 ReturnToEgg(skipFirstTp := false) {
     Loop 3 {
         if !(skipFirstTp && A_Index = 1)
@@ -1214,6 +1551,13 @@ ReturnToEgg(skipFirstTp := false) {
 TestEgg() {
     St.pos := 0
     St.axeEquipped := false
+    Cfg.idleMode := NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode))
+    if (Cfg.idleMode = "snow") {
+        Note("Snow test started (F7)...")
+        ReturnToSnow()
+        Note("Snow test complete.", 4000)
+        return
+    }
     Note("Egg test started (F7)...")
     Teleport()
     EquipAxe()
@@ -1223,11 +1567,11 @@ TestEgg() {
 
 ; ------------------------------------------------------------------ teleport --
 
-Teleport() {
+Teleport(skipCamera := false, allowEggLeave := true) {
     Hold([])
     if !St.pos {
         EnsureClassGuiClosed()
-        if EggVisible()
+        if (allowEggLeave && EggVisible())
             LeaveEgg()
     }
     Loop 5 {
@@ -1241,7 +1585,7 @@ Teleport() {
             if (A_Index = 2) {
                 EnsureTreePopupClosed()
                 EnsureClassGuiClosed()
-                if EggVisible()
+                if (allowEggLeave && EggVisible())
                     LeaveEgg()
             }
             open := MenuOpen()
@@ -1250,7 +1594,14 @@ Teleport() {
                 Nap(220)
                 open := MenuOpen()
             }
-            if !open && (EnsureTreePopupClosed() || EnsureElfTutelClosed()) {
+            if (!open && (EnsureTreePopupClosed() || EnsureElfTutelClosed())) {
+                Tap("t")
+                Nap(220)
+                open := MenuOpen()
+            }
+            if (!open && !allowEggLeave && EggVisible()) {
+                ; user had Snow selected but started directly on an egg
+                LeaveEgg()
                 Tap("t")
                 Nap(220)
                 open := MenuOpen()
@@ -1268,9 +1619,11 @@ Teleport() {
                 stillOpen := MenuOpen()
             }
             if !stillOpen {
-                SetupCamera()
-                St.pos := Net.spawn
-                St.since := 0
+                if !skipCamera {
+                    SetupCamera()
+                    St.pos := Net.spawn
+                    St.since := 0
+                }
                 return
             }
             if Cfg.trace
@@ -1281,9 +1634,9 @@ Teleport() {
             if Cfg.trace
                 LogLine("TRACE Teleport menu not detected try=" A_Index)
             CaptureFrame("tp_blocked_" A_Index)
-            if EggVisible()
+            if (allowEggLeave && EggVisible())
                 LeaveEgg()
-            else if (!St.pos && A_Index >= 2) {
+            else if (allowEggLeave && !St.pos && A_Index >= 2) {
                 ; step away from the egg even if hatch animations hide the prompt
                 Hold(A_Index >= 3 ? ["a", Cfg.leaveKey] : [Cfg.leaveKey])
                 Nap(900)
@@ -3931,11 +4284,21 @@ EnsureDir(dir) {
         DirCreate dir
 }
 
+NormalizeIdleMode(mode) {
+    return (StrLower(Trim(String(mode))) = "snow") ? "snow" : "egg"
+}
+
 LoadSettings() {
     defaults := [
         ["game", "window", "Window", "ahk_exe RobloxPlayerBeta.exe"],
         ["game", "windowW", "WindowW", 1024],
         ["game", "windowH", "WindowH", 768],
+        ["idle", "idleMode", "Mode", "egg"],
+        ["idle", "snowBtnX", "SnowBtnX", 0.6336],
+        ["idle", "snowBtnY", "SnowBtnY", 0.4315],
+        ["idle", "snowWalkRightMs", "SnowWalkRightMs", 1100],
+        ["idle", "autoCollectX", "AutoCollectBtnX", 0.0448],
+        ["idle", "autoCollectY", "AutoCollectBtnY", 0.2412],
         ["walk", "speed", "Speed", 38],
         ["walk", "stationWalk", "StationWalk", "w:7900,a:2600,wa:350"],
         ["walk", "eggWalk", "EggWalk", "w:6500,a:2000,w:600"],
@@ -3974,6 +4337,7 @@ LoadSettings() {
         }
         c.%d[2]% := IsNumber(value) ? Number(value) : value
     }
+    c.idleMode := NormalizeIdleMode(c.idleMode)
     ReconnectAccounts.MigrateLegacy()
     c.tpPx := c.tpSeconds * c.speed
     return c
