@@ -12,7 +12,7 @@ PD_Init() {
     Cfg := LoadSettings()
     Data := BuildMapData()
     Net := BuildNetwork()
-    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map(), rowAlts: Map(), triedAlts: Map()}
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map(), rowAlts: Map(), triedAlts: Map(), wrongNumber: 0}
     PruneFailedOcrDirs()
     SetTimer PruneFailedOcrDirs, 900000
 }
@@ -115,7 +115,7 @@ HourlyRun() {
     Loop {
         ResetLog()
         PruneFailedOcrDirs()
-        LogLine("Starting new run. [row-height v7 | idle=" idleLoc "]")
+        LogLine("Starting new run. [keep-going v9 | idle=" idleLoc "]")
         Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
         St.paused := false
         St.consecFails := 0
@@ -726,7 +726,8 @@ PickUp() {
 DeliverAll(initialList := 0) {
     St.cachedList := 0
     fails := Map()
-    Loop 6 {
+    stuck := Map()    ; houses that keep rejecting: left until everything else is delivered
+    Loop 8 {
         if (A_Index = 1 && initialList && initialList.Count) {
             list := initialList
             initialList := 0
@@ -745,8 +746,14 @@ DeliverAll(initialList := 0) {
             }
         }
         remaining := list
-        walkFailed := Map()
-        order := PlanOrder(St.pos ? St.pos : Net.spawn, remaining)
+        todo := Map()
+        for h, c in remaining
+            if !stuck.Has(h)
+                todo[h] := c
+        if !todo.Count
+            throw OcrError("Only house(s) that keep rejecting are left: " FormatHouseList(remaining))
+        walkFailed := stuck.Clone()    ; also keeps them from being tried as on-route stops
+        order := PlanOrder(St.pos ? St.pos : Net.spawn, todo)
         Note("Route: " JoinHouses(order))
         for house in order {
             if !remaining.Has(house)
@@ -755,10 +762,13 @@ DeliverAll(initialList := 0) {
             forceTp := walkFailed.Has(house)
             res := DeliverTo(house, remaining, forceTp, walkFailed)
             if !res.done {
-                if !res.usedTp
-                    LogLine("Walk-first miss on house #" house " - retrying with teleport")
-                ; retry from a fresh, known position via teleport (DeliverTo teleports when forceTp=true)
-                res := DeliverTo(house, remaining, true, walkFailed)
+                ; a wrong number will not get better by teleporting, so only retry pathing misses
+                if (St.wrongNumber != house) {
+                    if !res.usedTp
+                        LogLine("Walk-first miss on house #" house " - retrying with teleport")
+                    ; retry from a fresh, known position via teleport (DeliverTo teleports when forceTp=true)
+                    res := DeliverTo(house, remaining, true, walkFailed)
+                }
                 if !res.done {
                     ; the game did not accept this house: the number was probably misread, so try likely alternatives
                     SaveFailedOcr("house_rejected", "House #" house, St.lastListTrace, true)
@@ -776,8 +786,8 @@ DeliverAll(initialList := 0) {
                     St.houseFails[house] := St.houseFails.Has(house) ? St.houseFails[house] + 1 : 1
                     totalFails := St.houseFails[house]
                     if (fails[house] >= 2 || totalFails >= 3) {
-                        LogLine("ERROR: House #" house " missed " totalFails "x after teleport - treating as OCR misread and checking gift station.")
-                        throw OcrError("House #" house " missed " totalFails "x after teleport. Checking gift station.")
+                        LogLine("House #" house " rejected " totalFails "x - skipping it and delivering the others first")
+                        stuck[house] := true
                     }
                     St.since := 99
                     continue
@@ -930,6 +940,8 @@ WalkAndCollect(target, remaining, mainHouse, walkFailed := 0) {
             St.delivered += remaining[stopHouse]
             remaining.Delete(stopHouse)
             LogLine("On-route house #" stopHouse " delivered=yes")
+        } else if (St.wrongNumber = stopHouse) {
+            continue    ; position is fine; this house gets its own visit (and alternatives) later
         } else {
             LogLine("On-route house #" stopHouse " missed - resetting via teleport before continuing")
             if walkFailed
@@ -945,7 +957,21 @@ WalkAndCollect(target, remaining, mainHouse, walkFailed := 0) {
     }
 }
 
+; True when the red "Wrong House!" message is on screen.
+WrongHouseShown() {
+    pattern := "i)[vw]r[o0]n[gq9]"
+    return RegExMatch(ReadArea(0.28, 0.72, 0.44, 0.17, 3).Text, pattern)
+        || RegExMatch(ReadAreaSmooth(0.28, 0.72, 0.44, 0.17, 3).Text, pattern)
+}
+
+; The house number on the "E - Deliver" prompt, or 0 if it cannot be read.
+PromptHouse() {
+    text := ReadAreaSmooth(0.2, 0.25, 0.6, 0.55, 2).Text
+    return RegExMatch(text, "is)H[o0]u[s5]e\s*#\s*(\d{1,2})[^\d]{0,8}?Deliver(?!ed)", &m) ? Integer(m[1]) : 0
+}
+
 DeliverAtCurrentNode(house) {
+    St.wrongNumber := 0
     target := Net.houseNode[house]
     p := Net.pts[target]
     door := Data.houses[house]
@@ -965,7 +991,13 @@ DeliverAtCurrentNode(house) {
     CaptureFrame("door_" house)
     done := Delivered(house)
 
-    if !done {
+    ; at the right door (the prompt shows our number) and still refused: the number itself is wrong
+    if (!done && WrongHouseShown() && PromptHouse() = house) {
+        St.wrongNumber := house
+        LogLine("Game says Wrong House at #" house " - OCR misread the list")
+    }
+
+    if (!done && !St.wrongNumber) {
         ; tiny centered step-in and micro-adjust only if direct approach fell barely shy
         for d in [[0, -5], [0, -5], [-6, 0], [12, 0]] {
             Move(d[1], d[2], true, "sweep_" house)
@@ -3038,7 +3070,7 @@ SampleInk(grid, h, w, fy, fx) {
 }
 
 ; Measures the number after '#' directly from row pixels.
-; count: 1 or 2 digits (0 = unsure). tens3: true when the first of two digits is clearly a '3'.
+; count: 1 or 2 digits (0 = unsure). tens: the first of two digits (1-3) when its shape is clear, else 0.
 NumberShape(pBox, y0, y1, bw) {
     static tmpl1 := [
         [0.36, 0.93], [0.99, 1.00], [0.97, 1.00], [0.36, 1.00],
@@ -3054,7 +3086,7 @@ NumberShape(pBox, y0, y1, bw) {
         [0.00, 0.74, 1.00, 0.69], [0.67, 0.01, 0.49, 0.96], [1.00, 0.77, 0.89, 0.83],
         [0.55, 0.94, 0.86, 0.24]
     ]
-    info := {count: 0, tens3: false, width: 0.0}
+    info := {count: 0, tens: 0, width: 0.0}
     bh := y1 - y0 + 1
     if (bh < 5 || bw < 40)
         return info
@@ -3221,7 +3253,13 @@ NumberShape(pBox, y0, y1, bw) {
         if (e3 < mse3)
             mse3 := e3
     }
-    info.tens3 := (mse3 <= 0.10 && mse1 - mse3 >= 0.04 && mse2 - mse3 >= 0.04)
+    ; only trust the tens digit when one shape clearly beats the other two
+    if (mse1 <= 0.08 && Min(mse2, mse3) - mse1 >= 0.05)
+        info.tens := 1
+    else if (mse2 <= 0.08 && Min(mse1, mse3) - mse2 >= 0.05)
+        info.tens := 2
+    else if (mse3 <= 0.08 && Min(mse1, mse2) - mse3 >= 0.05)
+        info.tens := 3
     return info
 }
 
@@ -3236,7 +3274,7 @@ ShapeAllows(shape, house) {
         return false
     if (shape.count = 1 && house = 10)
         return false
-    if (shape.tens3 && house >= 10 && house < 20)
+    if (shape.tens && house >= 10 && house // 10 != shape.tens)
         return false
     return true
 }
@@ -3246,8 +3284,8 @@ ShapeAllows(shape, house) {
 FixHouseByShape(house, pBox, y0, y1, bw) {
     shape := NumberShape(pBox, y0, y1, bw)
     fixed := house
-    if (shape.tens3 && fixed >= 10 && fixed < 20)
-        fixed += 20
+    if (shape.tens && fixed >= 10)
+        fixed := shape.tens * 10 + Mod(fixed, 10)
     else if (shape.count = 2 && fixed < 10) {
         h4 := MatchHouseEndsIn4(pBox, y0, y1, bw)
         fixed := (h4 >= 10) ? h4 : 0
@@ -3686,10 +3724,11 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
         minTitleCream := Max(6, Round(scanW * 0.10))
         minScrollFill := Round(scanW * 0.72)
         borderDark := Round(scanW * 0.85)
-        inBand := false, rStart := 0, titleRows := 0, sawTitle := false
+        maxGreen := Max(4, Round(scanW * 0.05))
+        inBand := false, rStart := 0, titleRows := 0, sawTitle := false, bgRows := 0, sawScrollBg := false
         loop bh {
             py := A_Index - 1
-            dark := 0, red := 0, hiRed := 0, cream := 0
+            dark := 0, red := 0, hiRed := 0, cream := 0, green := 0
             x := xStart
             while (x <= xEnd) {
                 argb := 0
@@ -3704,15 +3743,26 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                 }
                 if (rC >= 220 && gC >= 205 && bC >= 175 && rC >= bC + 15)
                     cream += 1
+                if (gC > rC + 20 && gC > bC + 15)
+                    green += 1
                 x += 1
             }
             if (!sawTitle) {
-                if (red >= minTitleRed && hiRed >= minTitleHiRed && cream >= minTitleCream && (red + cream) >= minScrollFill) {
+                if (green < maxGreen && red >= minTitleRed && hiRed >= minTitleHiRed && cream >= minTitleCream && (red + cream) >= minScrollFill) {
                     titleRows += 1
                     if (titleRows >= 2)
-                        sawTitle := true
+                        sawTitle := true, bgRows := 0, sawScrollBg := false
                 } else {
                     titleRows := 0
+                }
+            } else if (!sawScrollBg) {
+                ; require clean cream scroll padding below the red ribbon so roof/tree scenery cannot look like house rows
+                if (cream >= minScrollFill && dark < 4 && red < 5 && green < maxGreen) {
+                    bgRows += 1
+                    if (bgRows >= 2)
+                        sawScrollBg := true
+                } else if (green >= maxGreen) {
+                    sawTitle := false, titleRows := 0, bgRows := 0
                 }
             }
             ; stop at the scroll's bottom dark outline so scenery below cannot be counted as house rows
@@ -3722,9 +3772,9 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
                 inBand := false
                 if (bands.Length > 0)
                     break
-                sawTitle := false, titleRows := 0
+                sawTitle := false, titleRows := 0, bgRows := 0, sawScrollBg := false
             }
-            isText := (sawTitle && cream >= minCream && dark >= minDark && dark < maxDark && red < 5 && (cream + dark) >= minScrollFill)
+            isText := (sawTitle && sawScrollBg && cream >= minCream && dark >= minDark && dark < maxDark && red < 5 && green < maxGreen && (cream + dark) >= minScrollFill)
             if (isText && !inBand)
                 inBand := true, rStart := py
             else if (!isText && inBand) {
