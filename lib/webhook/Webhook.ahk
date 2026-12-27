@@ -79,7 +79,7 @@ class Webhook {
         defaults := Map(
             "Disconnect", "1", "Rejoin", "1", "RejoinFail", "1", "Empty", "1", "Hatch", "1", "Error", "1", "Axe", "1", "Focus", "1", "Warn", "1", "Started", "0",
             "PingId", "", "HatchOk", "1", "HatchWords", "Secret|Supreme|Ultimate", "HatchScanSecs", "2", "HatchFuzzy", "1", "HatchDebug", "0",
-            "BakeryStart", "1", "BakeryStop", "1", "BakeryRecord", "1", "BakeryDevReady", "1", "BakeryVipReady", "1", "BakeryVipSkip", "1",
+            "BakeryStart", "1", "BakeryStop", "1", "BakeryCookie", "1", "BakeryRecord", "1", "BakeryDevReady", "1", "BakeryVipReady", "1", "BakeryVipSkip", "1", "BakeryKeepAlive", "1",
             "BakeryApproach", "1", "BakerySale", "1", "BakerySaleFail", "1", "BakeryTimeout", "1", "BakerySafety", "1", "BakeryOcrNote", "0", "BakeryRetry", "1",
             "StockingsStart", "1", "StockingsStop", "1", "StockingsArrowFix", "1", "StockingsOpened", "1", "StockingsDone", "1", "StockingsRefused", "1", "StockingsNoStart", "1",
             "GuardSweep", "1", "GuardAutoBind", "1"
@@ -105,16 +105,19 @@ class Webhook {
 
     ; key = option name in settings.ini; critical events ping PingId if one is set
     ; preShot = a screenshot that was already taken (the alert then owns the file and deletes it)
-    static Event(key, title, text, color := 0x5865F2, shot := true, cooldownS := 30, critical := false, preShot := "") {
+    ; throttleKey = optional separate cooldown bucket while still gated by On(key)
+    static Event(key, title, text, color := 0x5865F2, shot := true, cooldownS := 30, critical := false, preShot := "", throttleKey := "") {
         taken := false
         path := ""
+        tk := ""
         try {
             if !this.HasSaved() || !this.On(key)
                 return
+            tk := (throttleKey != "") ? throttleKey : key
             now := A_TickCount
-            if (this.last.Has(key) && now - this.last[key] < cooldownS * 1000)
+            if (this.last.Has(tk) && now - this.last[tk] < cooldownS * 1000)
                 return
-            this.last[key] := now
+            this.last[tk] := now
             path := preShot != "" ? preShot : (shot ? this.Capture(key) : "")
             content := ""
             id := this.Opt("PingId", "")
@@ -124,8 +127,17 @@ class Webhook {
             item.tries := 0
             item.due := 0
             item.live := false
-            if (this.queue.Length >= 8)
-                this.Drop(this.queue[1])
+            if (this.queue.Length >= 24) {
+                dropIdx := 1
+                for idx, q in this.queue {
+                    if (q.HasOwnProp("key") && (q.key = "BakeryCookie" || q.key = "BakeryRetry")) {
+                        dropIdx := idx
+                        break
+                    }
+                }
+                this.Drop(this.queue[dropIdx])
+            }
+            item.key := key
             this.queue.Push(item)
             taken := true
             LogLine("WEBHOOK: queued '" key "' (shot=" (path != "" ? "yes" : "no") ")")
@@ -135,7 +147,8 @@ class Webhook {
             }
         } catch Error as e {
             LogLine("WEBHOOK: Event(" key ") failed: " e.Message)
-            try this.last.Delete(key)
+            if (tk != "")
+                try this.last.Delete(tk)
         } finally {
             if !taken {
                 this.Discard(preShot)
@@ -569,7 +582,21 @@ class Webhook {
     ; window covers part of it and would end up in the image)
     static Snap() {
         try {
-            hwnd := WinExist(Cfg.window)
+            hwnd := 0
+            try hwnd := HasMethod(ScriptRunner, "FindRobloxWindow") ? ScriptRunner.FindRobloxWindow(Cfg.window) : WinExist(Cfg.window)
+            if (!hwnd && Cfg.window = "ahk_exe RobloxPlayerBeta.exe") {
+                try {
+                    for h in WinGetList("ahk_class WINDOWSCLIENT") {
+                        try {
+                            p := StrLower(WinGetProcessName("ahk_id " h))
+                            if (RegExMatch(p, "^robloxplayer[a-z0-9_-]*\.exe$") && !RegExMatch(p, "(?:launcher|installer|crash)")) {
+                                hwnd := h
+                                break
+                            }
+                        }
+                    }
+                }
+            }
             if (!hwnd || WinGetMinMax(hwnd) = -1)
                 return 0
             WinGetClientPos &x, &y, &w, &h, hwnd

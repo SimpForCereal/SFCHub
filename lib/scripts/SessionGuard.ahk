@@ -153,6 +153,8 @@ Tick() {
             continue
         if (!AcctStatus.Has(acct.id) || AcctStatus[acct.id] = "Closed" || AcctStatus[acct.id] = "Unbound" || AcctStatus[acct.id] = "Disabled")
             AcctStatus[acct.id] := "Watching"
+        if (!LastInput.Has(acct.id) || LastInput[acct.id] <= 0)
+            LastInput[acct.id] := nowUtc
 
         prev := LastCheck.Has(acct.id) ? LastCheck[acct.id] : 0
         if (nowMs - prev < 4000)
@@ -174,16 +176,46 @@ Tick() {
         }
     }
 
-    ; 2) Keep-alive sweep (cooperative turn-taking: never overrules an active macro cycle)
+    ; 2) Keep-alive sweep (cooperative turn-taking: never overrules an active macro cycle,
+    ;    except waiting_dev / waiting_vip passive holds and a 14m anti-AFK safety ceiling)
     forceFlag := FileExist(KeepAliveFlag) != ""
     reason := ShouldRunKeepAlive(nowUtc, forceFlag, &targetUtc)
     if (reason != "") {
-        macrosBusy := ScriptRunner.AreMacrosBusy("session_guard")
-        if macrosBusy {
+        busyIds := ScriptRunner.ActiveBusyMacroIds("session_guard")
+        if busyIds.Length {
+            maxNonPdIdle := 0
+            maxAnyIdle := 0
+            pdOnlyBusy := (busyIds.Length = 1 && busyIds[1] = "present_delivery")
+            for acct in Accounts {
+                if (!acct.enabled || !GetLiveHwnd(acct))
+                    continue
+                li := LastInput.Has(acct.id) ? LastInput[acct.id] : nowUtc
+                idle := Max(0, nowUtc - li)
+                if (idle > maxAnyIdle)
+                    maxAnyIdle := idle
+                if (!IsPdAccount(acct) && idle > maxNonPdIdle)
+                    maxNonPdIdle := idle
+            }
+            if (pdOnlyBusy && maxNonPdIdle >= 660) {
+                LogLine("Keep-alive safety sweep (" maxNonPdIdle "s idle on non-PD account while PD busy) — jumping non-PD windows now.")
+                RunKeepAliveSweep("afk-safety", 0, true, true)
+                if ShouldStop()
+                    ExitApp()
+                WriteState()
+                return
+            }
+            if (maxAnyIdle >= 840) {
+                LogLine("Keep-alive hard deadline (" maxAnyIdle "s idle while [" JoinBusyIds(busyIds) "] busy) — forcing anti-AFK jump before 20m kick!")
+                RunKeepAliveSweep("afk-deadline", 0, true, false)
+                if ShouldStop()
+                    ExitApp()
+                WriteState()
+                return
+            }
             if (Phase != "deferred") {
                 Phase := "deferred"
                 WriteState()
-                LogLine("Keep-alive (" reason ") waiting for active macro cycle to finish...")
+                LogLine("Keep-alive (" reason ") waiting for active macro cycle [" JoinBusyIds(busyIds) "] to finish...")
             }
         } else {
             RunKeepAliveSweep(reason, targetUtc)
@@ -220,7 +252,14 @@ ShouldRunKeepAlive(nowUtc, forceFlag, &targetUtc) {
     return ""
 }
 
-RunKeepAliveSweep(reason, targetUtc := 0) {
+JoinBusyIds(ids) {
+    out := ""
+    for idx, id in ids
+        out .= (idx > 1 ? ", " : "") id
+    return out
+}
+
+RunKeepAliveSweep(reason, targetUtc := 0, forceSafety := false, skipBusyPd := false) {
     global GuardActive, Phase, LastKeepAlive, NextKeepAlive, PreWindowDoneFor
     targets := []
     pdHwnd := 0
@@ -232,25 +271,29 @@ RunKeepAliveSweep(reason, targetUtc := 0) {
             continue
         if (HandledHwnd.Has(acct.id) && HandledHwnd[acct.id] = hwnd)
             continue
-        targets.Push({acct: acct, hwnd: hwnd})
         if (IsPdAccount(acct))
             pdHwnd := hwnd
+        if (skipBusyPd && IsPdAccount(acct))
+            continue
+        targets.Push({acct: acct, hwnd: hwnd})
     }
     nowUtc := ScriptRunner.NowUtc()
     if !targets.Length {
         if (reason = "manual" && FileExist(KeepAliveFlag))
             try FileDelete KeepAliveFlag
-        LastKeepAlive := nowUtc
-        NextKeepAlive := nowUtc + KeepAliveIntervalSec
-        if (targetUtc > 0)
-            PreWindowDoneFor := targetUtc
-        Phase := "idle"
+        if !skipBusyPd {
+            LastKeepAlive := nowUtc
+            NextKeepAlive := nowUtc + KeepAliveIntervalSec
+            if (targetUtc > 0)
+                PreWindowDoneFor := targetUtc
+            Phase := "idle"
+        }
         return
     }
 
     ; Final race check right before claiming GuardActive so we never overrule a macro
     ; that started a new cycle in the same millisecond.
-    if ScriptRunner.AreMacrosBusy("session_guard") {
+    if (!forceSafety && ScriptRunner.AreMacrosBusy("session_guard")) {
         Phase := "deferred"
         WriteState()
         return
@@ -275,7 +318,7 @@ RunKeepAliveSweep(reason, targetUtc := 0) {
                 aborted := true
                 break
             }
-            if (ScriptRunner.AreMacrosBusy("session_guard")) {
+            if (!forceSafety && ScriptRunner.AreMacrosBusy("session_guard")) {
                 LogLine("Keep-alive sweep paused — a macro became busy.")
                 aborted := true
                 break
@@ -381,7 +424,7 @@ GetLiveHwnd(acct) {
     try {
         if !WinExist("ahk_id " acct.boundHwnd)
             return 0
-        if (StrLower(WinGetProcessName("ahk_id " acct.boundHwnd)) != "robloxplayerbeta.exe")
+        if !ScriptRunner.IsRobloxProcessHwnd(acct.boundHwnd)
             return 0
         return acct.boundHwnd
     }
@@ -405,7 +448,7 @@ EnsureAutoBind() {
         return
     freeHwnds := []
     try {
-        for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe") {
+        for hwnd in ScriptRunner.ListRobloxHwnds() {
             if !usedHwnds.Has(hwnd)
                 freeHwnds.Push(hwnd)
         }
@@ -608,7 +651,7 @@ HandleAccountDisconnect(acct, hwnd, disc, savedSpotOverride := 0, restoreZ := tr
 SnapshotRobloxPids() {
     pids := Map()
     try {
-        for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe")
+        for hwnd in ScriptRunner.ListRobloxHwnds()
             pids[WinGetPID("ahk_id " hwnd)] := true
     }
     return pids
@@ -620,7 +663,7 @@ WaitForNewRobloxWindow(existingPids, timeoutMs := 60000) {
         if ShouldStop()
             return 0
         try {
-            for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe") {
+            for hwnd in ScriptRunner.ListRobloxHwnds() {
                 pid := WinGetPID("ahk_id " hwnd)
                 if existingPids.Has(pid)
                     continue
@@ -753,7 +796,7 @@ CaptureZOrderSnapshot() {
     snap := []
     ; WinGetList returns matching Roblox windows in top-to-bottom Z-order without reading any other programs.
     try {
-        for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe") {
+        for hwnd in ScriptRunner.ListRobloxHwnds() {
             if acctByHwnd.Has(hwnd) {
                 snap.Push({hwnd: hwnd, acctId: acctByHwnd[hwnd]})
                 continue
@@ -945,7 +988,7 @@ FindLogPathsForHwnd(hwnd) {
 GetLiveRobloxStartEpochs() {
     epochs := []
     try {
-        for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe") {
+        for hwnd in ScriptRunner.ListRobloxHwnds() {
             pid := 0
             try pid := WinGetPID("ahk_id " hwnd)
             if !pid

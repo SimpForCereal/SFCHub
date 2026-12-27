@@ -186,13 +186,35 @@ class ScriptRunner {
         try IniDelete this.ActivityPath, "next_action", id
     }
 
-    static AreMacrosBusy(excludeId := "") {
-        if !FileExist(this.ActivityPath)
+    ; Returns true when a Bakery script is actively running but sitting safely in passive
+    ; counter wait ("waiting_dev" or "waiting_vip") where keep-alive jumps are always safe.
+    static IsScriptPassivelyWaiting(id) {
+        stateFile := ""
+        if (id = "bakery")
+            stateFile := this.BakeryStatePath
+        if (stateFile = "" || !FileExist(stateFile))
             return false
+        try {
+            running := IniRead(stateFile, "status", "Running", "0")
+            if (running != "1")
+                return false
+            pid := Integer(IniRead(stateFile, "status", "Pid", "0"))
+            if (pid && !ProcessExist(pid))
+                return false
+            phase := StrLower(Trim(IniRead(stateFile, "status", "Phase", "")))
+            return (phase = "waiting_dev" || phase = "waiting_vip" || phase = "paused" || phase = "guard_wait")
+        }
+        return false
+    }
+
+    static ActiveBusyMacroIds(excludeId := "") {
+        ids := []
+        if !FileExist(this.ActivityPath)
+            return ids
         section := ""
         try section := IniRead(this.ActivityPath, "busy")
         if (section = "")
-            return false
+            return ids
         for line in StrSplit(StrReplace(section, "`r`n", "`n"), "`n") {
             if !RegExMatch(line, "^([^=]+)=(.*)$", &m)
                 continue
@@ -206,9 +228,17 @@ class ScriptRunner {
                 this.ClearScriptState(id)
                 continue
             }
-            return true
+            if this.IsScriptPassivelyWaiting(id) {
+                try IniWrite 0, this.ActivityPath, "busy", id
+                continue
+            }
+            ids.Push(id)
         }
-        return false
+        return ids
+    }
+
+    static AreMacrosBusy(excludeId := "") {
+        return this.ActiveBusyMacroIds(excludeId).Length > 0
     }
 
     static SecondsUntilNextAction(excludeId := "") {
@@ -252,6 +282,13 @@ class ScriptRunner {
         return false
     }
 
+    static IsGuardDeferred() {
+        if !this.IsRunning("session_guard")
+            return false
+        try return IniRead(this.GuardStatePath, "status", "Phase", "idle") = "deferred"
+        return false
+    }
+
     static LastKeepAliveUtc() {
         if !FileExist(this.GuardStatePath)
             return 0
@@ -289,5 +326,81 @@ class ScriptRunner {
             Sleep 200
         }
         return !this.IsGuardActive()
+    }
+
+    ; ---------- Roblox / VR client window helpers ----------
+
+    static IsRobloxExeName(procName) {
+        p := StrLower(Trim(String(procName)))
+        return (RegExMatch(p, "^robloxplayer[a-z0-9_-]*\.exe$") > 0) && !RegExMatch(p, "(?:launcher|installer|crash)")
+    }
+
+    static IsRobloxProcessHwnd(hwnd) {
+        if (!hwnd || !WinExist("ahk_id " hwnd))
+            return false
+        try return this.IsRobloxExeName(WinGetProcessName("ahk_id " hwnd))
+        return false
+    }
+
+    static ListRobloxHwnds() {
+        out := []
+        seen := Map()
+        for criteria in ["ahk_class WINDOWSCLIENT", "ahk_exe RobloxPlayerBeta.exe", "ahk_exe RobloxPlayerBetaVR.exe", "ahk_exe RobloxPlayerVR.exe"] {
+            try {
+                for hwnd in WinGetList(criteria) {
+                    if seen.Has(hwnd)
+                        continue
+                    if (criteria = "ahk_exe RobloxPlayerBeta.exe" || this.IsRobloxProcessHwnd(hwnd)) {
+                        seen[hwnd] := true
+                        out.Push(hwnd)
+                    }
+                }
+            }
+        }
+        if (out.Length = 0) {
+            try {
+                for hwnd in WinGetList() {
+                    if (!seen.Has(hwnd) && this.IsRobloxProcessHwnd(hwnd)) {
+                        seen[hwnd] := true
+                        out.Push(hwnd)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    static FindRobloxWindow(winSpec := "ahk_exe RobloxPlayerBeta.exe") {
+        s := Trim(String(winSpec))
+        if (s != "" && s != "ahk_exe RobloxPlayerBeta.exe") {
+            try {
+                if (hwnd := WinExist(s))
+                    return hwnd
+            }
+        }
+        try {
+            activeHwnd := WinActive("A")
+            if (activeHwnd && this.IsRobloxProcessHwnd(activeHwnd))
+                return activeHwnd
+        }
+        try {
+            if (hwnd := WinExist("ahk_exe RobloxPlayerBeta.exe"))
+                return hwnd
+        }
+        for hwnd in this.ListRobloxHwnds()
+            return hwnd
+        return 0
+    }
+
+    static IsRobloxWindowActive(winSpec := "ahk_exe RobloxPlayerBeta.exe") {
+        activeHwnd := 0
+        try activeHwnd := WinActive("A")
+        if !activeHwnd
+            return false
+        s := Trim(String(winSpec))
+        if (s != "" && s != "ahk_exe RobloxPlayerBeta.exe") {
+            try return WinActive(s) = activeHwnd
+        }
+        return this.IsRobloxProcessHwnd(activeHwnd)
     }
 }

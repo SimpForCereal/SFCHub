@@ -267,7 +267,7 @@ ClickStockingsOpenRow() {
         return true
     }
 
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return false
 
@@ -463,7 +463,7 @@ CloseStockingsModal() {
 ; ----------------------------------------------------- OCR & pixel checks --
 
 IsRemoteMachinesOpen() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return false
     try {
@@ -478,7 +478,7 @@ IsRemoteMachinesOpen() {
 }
 
 IsEventTabActive() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return false
     try {
@@ -493,7 +493,7 @@ IsEventTabActive() {
 }
 
 IsStockingsModalOpen() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return false
     try {
@@ -513,7 +513,7 @@ IsStockingsModalOpen() {
 }
 
 ReadStockingBannerText() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return ""
     try {
@@ -536,7 +536,7 @@ IsFrozenStockingText(txt) {
 }
 
 IsStopOpeningVisible() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return false
     try {
@@ -555,7 +555,7 @@ IsStopOpeningVisible() {
 ;   2) Row anchored between "Bakery Index" and "Elf Crafting" (+ red icon verify),
 ;   3) Fallback red stocking icon + green Open button check at the bottom-scroll slot.
 FindStockingsOpenButton() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd || !EnsureGdip()
         return 0
     try {
@@ -625,7 +625,7 @@ FindGreenOpenCenterNearY(targetFy) {
 }
 
 CountRedIconPixels(fx, fy, fw, fh) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd || !EnsureGdip()
         return 0
     try {
@@ -665,7 +665,7 @@ CountRedIconPixels(fx, fy, fw, fh) {
 ; Works even if a different stocking name shifts the arrow horizontally.
 FindStockingLeftArrow() {
     fallback := {x: Cfg.leftArrowX, y: Cfg.leftArrowY, src: "fallback"}
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd || !EnsureGdip()
         return fallback
     try {
@@ -743,7 +743,7 @@ FindOpen1Button() {
 }
 
 FindColorCenter(fx, fy, fw, fh, pred, minHits := 80) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd || !EnsureGdip()
         return 0
     try {
@@ -823,7 +823,7 @@ OcrRectResult(rx, ry, rw, rh, scale := 2.5, pad := 20) {
 ; ------------------------------------------------------- input & helpers --
 
 ForceWindowSize(targetW := 800, targetH := 600) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return
     if (WinGetMinMax(hwnd) != 0) {
@@ -849,7 +849,7 @@ ForceWindowSize(targetW := 800, targetH := 600) {
 }
 
 EnsureRobloxFocus() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         throw Error("Roblox window not found.")
     if (WinGetMinMax(hwnd) != 0) {
@@ -866,7 +866,7 @@ EnsureRobloxFocus() {
 ; Finds the dark scrollbar thumb along the right inner edge of Remote Machines.
 ; Thumb rows have >= 5 dark pixels across fx=0.690..0.703 (vs <= 2 for the thin outer border).
 FindRemoteScrollbarThumb() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd || !EnsureGdip()
         return 0
     try {
@@ -935,7 +935,7 @@ FindRemoteScrollbarThumb() {
 }
 
 MoveClientFracWithWiggle(fx, fy) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return
     WinGetClientPos &cx, &cy, &cw, &ch, hwnd
@@ -950,7 +950,7 @@ MoveClientFracWithWiggle(fx, fy) {
 }
 
 DragClientFrac(fx0, fy0, fx1, fy1, steps := 10) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return
     WinGetClientPos &cx, &cy, &cw, &ch, hwnd
@@ -972,7 +972,7 @@ DragClientFrac(fx0, fy0, fx1, fy1, steps := 10) {
 }
 
 ClickClientFrac(fx, fy) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
     if !hwnd
         return
     WinGetClientPos &cx, &cy, &cw, &ch, hwnd
@@ -1089,7 +1089,7 @@ CaptureFrame(label) {
     if !Cfg.trace
         return
     try {
-        hwnd := WinExist(Cfg.window)
+        hwnd := ScriptRunner.FindRobloxWindow(Cfg.window)
         if !hwnd
             return
         WinGetClientPos &cx, &cy, &cw, &ch, hwnd

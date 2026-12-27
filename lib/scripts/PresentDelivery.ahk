@@ -436,7 +436,7 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
             if stkOpen {
                 if (now - stkLastPoll >= 2500) {
                     stkLastPoll := now
-                    if WinActive(Cfg.window) {
+                    if PdIsGameActive() {
                         if PdStkIsStopOpeningVisible(true) {
                             stkMissCount := 0
                             stkMissTick := 0
@@ -477,8 +477,9 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
                     } else if (res = "refused") {
                         stkRefused := true
                     } else {
-                        retryMs := IsObject(stkCfg) ? (stkCfg.retrySec * 1000) : 60000
-                        stkNextTry := now + retryMs
+                        retrySec := (res = "no_start") ? (IsObject(stkCfg) ? stkCfg.retrySec : 60) : 15
+                        LogLine("Stockings: could not open (" res ") — retrying in " retrySec "s.")
+                        stkNextTry := now + retrySec * 1000
                     }
                 }
             }
@@ -1785,7 +1786,7 @@ PdStkFindStopOpeningPill(rect, &dbg := "") {
 
 PdStkFindStopOpeningButton(&dbg := "", fastOnly := false) {
     dbg := ""
-    if !WinActive(Cfg.window)
+    if !PdIsGameActive()
         return 0
     rect := GameRect()
     pillDbg := ""
@@ -1822,14 +1823,27 @@ PdStkIsStopOpeningVisible(fastOnly := false) {
     return IsObject(PdStkFindStopOpeningButton(&dbg, fastOnly))
 }
 
-PdStkIsRemoteMachinesOpen() {
-    txt := ReadAreaSmooth(0.29, 0.23, 0.42, 0.48, 2.0, 0, 1.0, 7, 16).Text
-    return RegExMatch(txt, "i)(?:remote\s*[.,\-_]?\s*mach|winter\s*shop|wint[e3o]r\s*(?:rewards|tickets)|snowball|christmas\s*(?:backpack|tree|prestige)|bakery\s*(?:helper|index)|elf\s*(?:tutel|craft)|santa\s*pass)") > 0
+PdStkIsRemoteMachinesOpen(&matchSrc := "") {
+    matchSrc := ""
+    txt := ReadAreaSmooth(0.29, 0.20, 0.42, 0.51, 2.0, 0, 1.0, 7, 16).Text
+    if RegExMatch(txt, "i)(?:remote\s*[.,\-_]?\s*mach|winter\s*shop|wint[e3o]r\s*(?:rewards|tickets)|christmas\s*(?:backpack|tree|prestige)|bakery\s*(?:helper|index)|cookies\s*for\s*rewards|st[o0]ck[il1]n|get\s*e[l1]v|elf\s*craft|craft\s*your\s*e[l1]v|santa\s*pass)", &m) {
+        matchSrc := "ocr:" m[0]
+        return true
+    }
+    if IsObject(PdStkFindScrollbarThumb()) {
+        greenBtn := PdFindColorCenter(0.575, 0.28, 0.108, 0.41,
+            (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
+        if IsObject(greenBtn) {
+            matchSrc := "thumb+green"
+            return true
+        }
+    }
+    return false
 }
 
 PdStkIsEventTabActive() {
     txt := ReadAreaSmooth(0.29, 0.23, 0.42, 0.48, 2.0, 0, 1.0, 7, 16).Text
-    return RegExMatch(txt, "i)(?:christmas|snowball|wint[e3o]r|bakery|stock[il1]n|elf|elves|santa|tutel)") > 0
+    return RegExMatch(txt, "i)(?:winter\s*shop|wint[e3o]r\s*(?:rewards|tickets)|christmas\s*(?:backpack|tree|prestige)|bakery\s*(?:helper|index)|cookies\s*for\s*rewards|st[o0]ck[il1]n|get\s*e[l1]v|elf\s*craft|craft\s*your\s*e[l1]v|santa\s*pass)") > 0
 }
 
 PdStkIsModalOpen() {
@@ -1861,7 +1875,7 @@ PdStkIsRewardBannerVisible() {
 }
 
 PdStkHasAnyUiOpen() {
-    if !WinActive(Cfg.window)
+    if !PdIsGameActive()
         return false
     return PdStkIsStopOpeningVisible(true) || PdStkIsModalOpen() || PdStkIsRemoteMachinesOpen()
 }
@@ -1883,7 +1897,7 @@ PdStkCloseModal(skipCheck := false) {
 PdStkCloseRemoteMachines(stkCfg, skipCheck := false) {
     if (!skipCheck && !PdStkIsRemoteMachinesOpen())
         return
-    xBtn := PdFindColorCenter(0.650, 0.190, 0.130, 0.110, (rc, gc, bc) => (rc >= 200 && gc <= 80 && bc <= 80), 40)
+    xBtn := PdFindColorCenter(0.650, 0.190, 0.130, 0.135, (rc, gc, bc) => (rc >= 200 && gc <= 80 && bc <= 80), 40)
     if xBtn {
         LogLine(Format("Stockings: closing Remote Machines (red X) at ({:.4f}, {:.4f}).", xBtn.x, xBtn.y))
         PdClickFrac(xBtn.x, xBtn.y)
@@ -2056,7 +2070,7 @@ PdStkFindOpenButton() {
             }
             lineTxt := Trim(lineTxt)
             fy := (res.ry + (sumY / lineObj.Words.Length - res.pad) / res.sc - res.cy) / res.ch
-            if (directY < 0 && RegExMatch(lineTxt, "i)(?:st[o0]ck[il1]n|get\s*e[l1]v)") && fy >= 0.34 && fy <= 0.67)
+            if (directY < 0 && RegExMatch(lineTxt, "i)(?:st[o0]ck[il1]n|get\s*e[l1]v)") && fy >= 0.29 && fy <= 0.69)
                 directY := fy
             if (bakeryIndexY < 0 && RegExMatch(lineTxt, "i)baker[yv]\s*[il1]ndex|cookies\s*for\s*rewards"))
                 bakeryIndexY := fy
@@ -2069,21 +2083,23 @@ PdStkFindOpenButton() {
         candY := directY, src := "ocr-stockings"
     else if (bakeryIndexY >= 0 && elfCraftingY > bakeryIndexY + 0.10)
         candY := (bakeryIndexY + elfCraftingY) / 2, src := "ocr-between"
-    else if (bakeryIndexY >= 0 && bakeryIndexY >= 0.34 && bakeryIndexY <= 0.56)
+    else if (bakeryIndexY >= 0 && bakeryIndexY >= 0.29 && bakeryIndexY <= 0.58)
         candY := bakeryIndexY + 0.088, src := "ocr-below-bakery"
-    else if (elfCraftingY >= 0 && elfCraftingY >= 0.44 && elfCraftingY <= 0.67)
+    else if (elfCraftingY >= 0 && elfCraftingY >= 0.39 && elfCraftingY <= 0.69)
         candY := elfCraftingY - 0.086, src := "ocr-above-elf"
-    if (candY >= 0.35 && candY <= 0.66) {
-        greenBtn := PdFindColorCenter(0.575, Max(0.30, candY - 0.030), 0.108, 0.060,
+    if (candY >= 0.29 && candY <= 0.68) {
+        greenBtn := PdFindColorCenter(0.575, Max(0.28, candY - 0.032), 0.108, 0.064,
             (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
         if greenBtn
             return {x: greenBtn.x, y: greenBtn.y, src: src}
     }
-    if (PdStkCountRedIconPixels(0.325, 0.455, 0.036, 0.055) >= 60) {
-        greenBtn := PdFindColorCenter(0.575, 0.450, 0.108, 0.060,
-            (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
-        if greenBtn
-            return {x: greenBtn.x, y: greenBtn.y, src: "icon-fallback"}
+    for slotY in [0.640, 0.560, 0.480, 0.400] {
+        if (PdStkCountRedIconPixels(0.325, slotY - 0.025, 0.036, 0.055) >= 55) {
+            greenBtn := PdFindColorCenter(0.575, slotY - 0.030, 0.108, 0.060,
+                (rc, gc, bc) => (gc >= 200 && bc <= 95 && rc >= 90 && rc <= 195), 120)
+            if greenBtn
+                return {x: greenBtn.x, y: greenBtn.y, src: "icon-fallback"}
+        }
     }
     return 0
 }
@@ -2181,6 +2197,15 @@ PdStkClickOpenRow() {
         PdClickFrac(hit.x, hit.y)
         return true
     }
+    if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb()) {
+        Nap(150)
+        if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb()) {
+            LogLine("WARNING: Remote Machines not open before scroll.")
+            CaptureFrame("snow_stk_remote_closed")
+            FlushFrames()
+            return false
+        }
+    }
     thumbBefore := PdStkFindScrollbarThumb()
     PdStkMoveWiggle(0.48, 0.50)
     Loop 5 {
@@ -2197,9 +2222,9 @@ PdStkClickOpenRow() {
     thumbAfter := PdStkFindScrollbarThumb()
     if (thumbBefore && thumbAfter && thumbAfter.y > thumbBefore.y + 0.015) {
         Loop 4 {
-            if !PdStkIsRemoteMachinesOpen() {
+            if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb()) {
                 Nap(200)
-                if !PdStkIsRemoteMachinesOpen()
+                if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb())
                     return false
             }
             PdStkMoveWiggle(0.48, 0.50)
@@ -2216,10 +2241,14 @@ PdStkClickOpenRow() {
             }
         }
     }
-    if !PdStkIsRemoteMachinesOpen() {
+    if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb()) {
         Nap(200)
-        if !PdStkIsRemoteMachinesOpen()
+        if (!PdStkIsRemoteMachinesOpen() && !PdStkFindScrollbarThumb()) {
+            LogLine("WARNING: Remote Machines closed before scrollbar drag.")
+            CaptureFrame("snow_stk_remote_closed")
+            FlushFrames()
             return false
+        }
     }
     thumb := PdStkFindScrollbarThumb()
     if thumb {
@@ -2233,8 +2262,8 @@ PdStkClickOpenRow() {
             return true
         }
         thumb2 := PdStkFindScrollbarThumb()
-        if (thumb2 && thumb2.y < 0.61) {
-            PdStkDragClientFrac(thumb2.x, thumb2.y, thumb2.x, 0.690, 10)
+        if (thumb2 && thumb2.y < 0.64) {
+            PdStkDragClientFrac(thumb2.x, thumb2.y, thumb2.x, 0.700, 10)
             Nap(280)
             hit := PdStkFindOpenButton()
             if hit {
@@ -2244,7 +2273,10 @@ PdStkClickOpenRow() {
             }
         }
     }
-    LogLine("WARNING: Could not locate Stockings row in Remote Machines.")
+    rowTxt := Trim(RegExReplace(ReadAreaSmooth(0.29, 0.23, 0.42, 0.48, 2.0, 0, 1.0, 7, 16).Text, "[\r\n]+", " | "))
+    LogLine("WARNING: Could not locate Stockings row in Remote Machines (OCR=[" SubStr(rowTxt, 1, 140) "]).")
+    CaptureFrame("snow_stk_row_miss")
+    FlushFrames()
     return false
 }
 
@@ -2262,34 +2294,48 @@ PdStkEnsureOpening(&stkCfgOut := 0) {
     }
 
     if !PdStkIsModalOpen() {
-        if !PdStkIsRemoteMachinesOpen() {
-            openedRemote := false
+        ClickRemote() {
             Loop 3 {
                 LogLine(Format("Stockings: clicking Remote button at ({:.4f}, {:.4f})...", stkCfg.remoteBtnX, stkCfg.remoteBtnY))
                 PdClickFrac(stkCfg.remoteBtnX, stkCfg.remoteBtnY)
                 tEnd := ActiveMs() + 1400
                 while (ActiveMs() < tEnd) {
                     Nap(80)
-                    if PdStkIsRemoteMachinesOpen() {
-                        openedRemote := true
-                        break
-                    }
+                    if PdStkIsRemoteMachinesOpen()
+                        return true
                 }
-                if openedRemote
-                    break
             }
-            if !openedRemote {
-                LogLine("WARNING: Could not open Remote Machines while farming Snow.")
-                return "no_remote"
-            }
+            return false
         }
-        if !PdStkIsEventTabActive() {
+        SelectEvent() {
             Loop 2 {
                 LogLine(Format("Stockings: clicking Event tab at ({:.4f}, {:.4f})...", stkCfg.eventTabX, stkCfg.eventTabY))
                 PdClickFrac(stkCfg.eventTabX, stkCfg.eventTabY)
                 Nap(250)
                 if PdStkIsEventTabActive()
-                    break
+                    return true
+            }
+            return false
+        }
+
+        rmSrc := ""
+        if !PdStkIsRemoteMachinesOpen(&rmSrc) {
+            if !ClickRemote() {
+                LogLine("WARNING: Could not open Remote Machines while farming Snow.")
+                return "no_remote"
+            }
+        } else if Cfg.trace {
+            LogLine("TRACE RemoteMachines detected (" rmSrc ").")
+        }
+        if !PdStkIsEventTabActive() {
+            if (!SelectEvent() && !PdStkFindScrollbarThumb()) {
+                LogLine("Stockings: Event tab inactive — clicking Remote button to ensure menu is open...")
+                if !ClickRemote() {
+                    LogLine("WARNING: Could not open Remote Machines while farming Snow.")
+                    return "no_remote"
+                }
+                if !PdStkIsEventTabActive()
+                    SelectEvent()
             }
         }
         if !PdStkClickOpenRow() {
@@ -2778,17 +2824,64 @@ NowMs() {
 
 ; ------------------------------------------------------------ screen reading --
 
+PdIsRobloxExe(procName) {
+    p := StrLower(Trim(String(procName)))
+    return (RegExMatch(p, "^robloxplayer[a-z0-9_-]*\.exe$") > 0) && !RegExMatch(p, "(?:launcher|installer|crash)")
+}
+
+PdFindGameHwnd() {
+    s := Trim(String(Cfg.window))
+    if (s != "" && s != "ahk_exe RobloxPlayerBeta.exe") {
+        try {
+            if (hwnd := WinExist(s))
+                return hwnd
+        }
+    }
+    try {
+        activeHwnd := WinActive("A")
+        if (activeHwnd && PdIsRobloxExe(WinGetProcessName("ahk_id " activeHwnd)))
+            return activeHwnd
+    }
+    try {
+        if (hwnd := WinExist("ahk_exe RobloxPlayerBeta.exe"))
+            return hwnd
+    }
+    for criteria in ["ahk_class WINDOWSCLIENT", "ahk_exe RobloxPlayerBetaVR.exe", "ahk_exe RobloxPlayerVR.exe"] {
+        try {
+            for hwnd in WinGetList(criteria) {
+                try if PdIsRobloxExe(WinGetProcessName("ahk_id " hwnd))
+                    return hwnd
+            }
+        }
+    }
+    return 0
+}
+
+PdIsGameActive() {
+    activeHwnd := 0
+    try activeHwnd := WinActive("A")
+    if !activeHwnd
+        return false
+    s := Trim(String(Cfg.window))
+    if (s != "" && s != "ahk_exe RobloxPlayerBeta.exe") {
+        try return WinActive(s) = activeHwnd
+    }
+    try return PdIsRobloxExe(WinGetProcessName("ahk_id " activeHwnd))
+    return false
+}
+
 GameRect() {
-    if !WinExist(Cfg.window)
+    hwnd := PdFindGameHwnd()
+    if !hwnd
         throw Error("Roblox window not found.")
-    if !WinActive(Cfg.window)
+    if !PdIsGameActive()
         throw Error("Roblox lost focus, so I stopped.")
-    WinGetClientPos &x, &y, &w, &h, Cfg.window
+    WinGetClientPos &x, &y, &w, &h, "ahk_id " hwnd
     return {x: x, y: y, w: w, h: h}
 }
 
 ForceWindowSize(targetW := 1024, targetH := 768) {
-    hwnd := WinExist(Cfg.window)
+    hwnd := PdFindGameHwnd()
     if !hwnd
         return
     if (WinGetMinMax(hwnd) != 0) {
@@ -2819,16 +2912,16 @@ ForceWindowSize(targetW := 1024, targetH := 768) {
 }
 
 FocusGame() {
-    hwnd := WinExist(Cfg.window)
+    hwnd := PdFindGameHwnd()
     if !hwnd
         throw Error("Roblox window not found.")
-    if WinActive(Cfg.window) {
-        WinGetClientPos &cx, &cy, &cw, &ch, hwnd
+    if PdIsGameActive() {
+        WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " hwnd
         if (cw = Cfg.windowW && ch = Cfg.windowH)
             return
     }
-    WinActivate Cfg.window
-    if !WinWaitActive(Cfg.window, , 3)
+    WinActivate "ahk_id " hwnd
+    if !WinWaitActive("ahk_id " hwnd, , 3)
         throw Error("Could not focus Roblox.")
     Sleep 100
     ForceWindowSize(Cfg.windowW, Cfg.windowH)
@@ -2837,7 +2930,7 @@ FocusGame() {
 
 ; Brings Roblox back to the front if something else took focus, and reports it.
 EnsureRobloxFocus() {
-    if (!WinExist(Cfg.window) || WinActive(Cfg.window))
+    if (!PdFindGameHwnd() || PdIsGameActive())
         return
     other := ""
     try other := WinGetProcessName("A")
@@ -5130,13 +5223,16 @@ CalibrateSpeed() {
 }
 
 SaveTeleportButton() {
-    if !WinActive(Cfg.window) {
+    if !PdIsGameActive() {
         Note("Click into Roblox, hover the Teleport button, then press " FormatKeyLabel(Cfg.keySaveTp) ".")
         return
     }
+    hwnd := PdFindGameHwnd()
+    if !hwnd
+        return
     CoordMode "Mouse", "Screen"
     MouseGetPos &mx, &my
-    WinGetClientPos &x, &y, &w, &h, Cfg.window
+    WinGetClientPos &x, &y, &w, &h, "ahk_id " hwnd
     Cfg.tpX := Round((mx - x) / w, 4), Cfg.tpY := Round((my - y) / h, 4)
     IniWrite Cfg.tpX, IniPath(), "teleport", "ButtonX"
     IniWrite Cfg.tpY, IniPath(), "teleport", "ButtonY"

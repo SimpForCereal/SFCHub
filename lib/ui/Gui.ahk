@@ -1341,7 +1341,7 @@ GetLiveAccountWindowText(acct) {
     if !acct.boundHwnd
         return "Unbound"
     try {
-        if WinExist("ahk_id " acct.boundHwnd) && StrLower(WinGetProcessName("ahk_id " acct.boundHwnd)) = "robloxplayerbeta.exe"
+        if ScriptRunner.IsRobloxProcessHwnd(acct.boundHwnd)
             return "HWND " acct.boundHwnd " (PID " WinGetPID("ahk_id " acct.boundHwnd) ")"
     }
     return "Closed"
@@ -1555,9 +1555,9 @@ PickWindowForSelected() {
         if !clickedHwnd
             return
         try {
-            if (StrLower(WinGetProcessName("ahk_id " clickedHwnd)) != "robloxplayerbeta.exe") {
+            if !ScriptRunner.IsRobloxProcessHwnd(clickedHwnd) {
                 Ui.win.Opt("+OwnDialogs")
-                MsgBox "That window is not RobloxPlayerBeta.exe."
+                MsgBox "That window is not Roblox (RobloxPlayerBeta*.exe)."
                 return
             }
         } catch {
@@ -1582,7 +1582,7 @@ PollPendingLaunch() {
         return
     }
     try {
-        for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe") {
+        for hwnd in ScriptRunner.ListRobloxHwnds() {
             pid := WinGetPID("ahk_id " hwnd)
             if !pl.existingPids.Has(pid) {
                 ReconnectAccounts.SetBoundHwnd(pl.id, hwnd)
@@ -1849,7 +1849,7 @@ SaveBakeryCoinBtn() {
             return
         MouseGetPos &mx, &my, &hitHwnd
         try {
-            if (StrLower(WinGetProcessName("ahk_id " hitHwnd)) != "robloxplayerbeta.exe") {
+            if !ScriptRunner.IsRobloxProcessHwnd(hitHwnd) {
                 Ui.win.Opt("+OwnDialogs")
                 MsgBox "Click inside the Roblox window."
                 return

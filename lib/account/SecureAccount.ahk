@@ -829,7 +829,7 @@ class ReconnectAccounts {
             return {ok: false, existingPids: Map(), msg: "Invalid VIP link for " acct.name "."}
         existingPids := Map()
         try {
-            for hwnd in WinGetList("ahk_exe RobloxPlayerBeta.exe")
+            for hwnd in ScriptRunner.ListRobloxHwnds()
                 existingPids[WinGetPID("ahk_id " hwnd)] := true
         }
         if this.HasCookie(id) {
