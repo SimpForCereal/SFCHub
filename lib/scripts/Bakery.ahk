@@ -35,7 +35,7 @@ global StatePath := ScriptRunner.BakeryStatePath
 global StopFlag := ScriptRunner.BakeryStopFlag
 global PauseFlag := ScriptRunner.BakeryPauseFlag
 global Held := Map()
-global Stats := {phase: "starting", loops: 0, cookiesMade: 0, cookiesSold: 0, vipSold: 0, devSold: 0, lastValue: 0, bestValue: 0, vipsSkipped: 0, retries: 0, ocrFixes: 0, shelfNudgeMs: 0}
+global Stats := {phase: "starting", loops: 0, cookiesMade: 0, cookiesSold: 0, vipSold: 0, devSold: 0, lastValue: 0, bestValue: 0, vipsSkipped: 0, retries: 0, ocrFixes: 0, shelfOffsetX: 0, shelfOffsetZ: 0, decorTrimX: 0, loopDx: 0, loopDz: 0}
 global LastCookieCardText := ""
 global LastCookieInfo := 0
 global ForceDecorLeftover := false
@@ -135,7 +135,12 @@ RunBakeryLoop() {
         ; 1. Dough Station (E with verified retry; NEVER throw a high-value or unreadable leftover cookie onto Sell Shelf)
         Stats.phase := "dough"
         WriteState()
-        AlignStation("Dough")
+        if needReset
+            AlignStation("Dough")
+        else
+            AlignDoughAfterWalkBack(&loopsSinceReset)
+        Stats.loopDx := 0
+        Stats.loopDz := 0
         CaptureFrame("st1_dough_before")
         gotDough := false
         if IsCurrentCookieVisible() {
@@ -500,6 +505,7 @@ RunBakeryLoop() {
             if Cfg.trace
                 LogLine(Format("TRACE Oven-trim: fx={:.3f} -> Decor right {}ms ({:+d}ms)", ovenRes.zoneMid, decorStep, -xTrim))
         }
+        Stats.decorTrimX := decorStep - Cfg.decorStepMs
         HoldWalkMs(Cfg.backKey, Cfg.decorBackMs)
         HoldWalkMs(Cfg.rightKey, decorStep)
         HoldWalkMs(Cfg.forwardKey, Cfg.decorForwardMs)
@@ -520,17 +526,16 @@ RunBakeryLoop() {
             continue
         }
         if !decorOk {
-            Stats.retries += 1
-            LogLine("Decor: hit wait ceiling — re-aligning and retrying Decor once in place...")
-            AlignStation("Decor", true)
             if IsDecoratePromptVisible() {
+                Stats.retries += 1
+                LogLine("Decor: 'Decorate' still visible — retrying in place...")
+                AlignStation("Decor", false)
                 TapKey(Cfg.interactKey)
                 decorOk := WaitDecoratingDone()
                 TapKey(Cfg.interactKey)
                 SleepCheck(50)
             }
-            if !decorOk
-                ForceDecorLeftover := true
+            ForceDecorLeftover := !decorOk
         } else {
             ForceDecorLeftover := false
         }
@@ -540,7 +545,7 @@ RunBakeryLoop() {
         if (preValStage = "none") {
             Stats.retries += 1
             LogLine("Decor: no cookie card visible after Take — retrying E...")
-            AlignStation("Decor", true)
+            AlignStation("Decor", false)
             TapKey(Cfg.interactKey)
             SleepCheck(180)
             preValStage := ReadCookieStage()
@@ -649,46 +654,69 @@ RunBakeryLoop() {
     }
 }
 
-DepositToSellShelf() {
+TrySellShelfInteract(waitMs := 0) {
+    ms := (waitMs > 0) ? waitMs : Cfg.afterShelfMs
+    TapKey(Cfg.interactKey)
+    tEnd := A_TickCount + ms
+    SleepCheck(Min(85, ms))
+    while (A_TickCount < tEnd) {
+        if !IsCurrentCookieVisible()
+            return true
+        SleepCheck(40)
+    }
+    return !IsCurrentCookieVisible()
+}
+
+PlaceHeldCookieOnSellShelf(&dx := 0, countSale := true) {
     global Stats
-    Stats.shelfNudgeMs := 0
-    Stats.phase := "shelf"
-    WriteState()
+    dx := 0
     HoldWalkMs(Cfg.backKey, Cfg.shelfBackMs)
     HoldWalkMs(Cfg.rightKey, Cfg.shelfStepMs)
     HoldWalkMs(Cfg.forwardKey, Cfg.shelfForwardMs)
     SleepCheck(30)
     CaptureFrame("shelf_before")
     LogLine("Placing cookie on Sell Shelf...")
-    TapKey(Cfg.interactKey)
-    tShelfEnd := A_TickCount + Cfg.afterShelfMs
-    SleepCheck(Min(90, Cfg.afterShelfMs))
-    while (A_TickCount < tShelfEnd) {
-        if !IsCurrentCookieVisible() {
+    if TrySellShelfInteract(Cfg.afterShelfMs) {
+        if countSale
             Stats.cookiesSold += 1
+        return true
+    }
+
+    Stats.retries += 1
+    LogLine("Sell Shelf: cookie still held — retrying E (1/3)...")
+    SleepCheck(150)
+    if TrySellShelfInteract(220) {
+        if countSale
+            Stats.cookiesSold += 1
+        return true
+    }
+
+    Loop 2 {
+        stepIdx := A_Index + 1
+        LogLine("Sell Shelf: still held — stepping right 90ms and retrying E (" stepIdx "/3)...")
+        HoldWalkMs(Cfg.rightKey, 90)
+        dx += 90
+        SleepCheck(30)
+        if TrySellShelfInteract(220) {
+            if countSale
+                Stats.cookiesSold += 1
             return true
         }
-        SleepCheck(45)
     }
-    Loop 2 {
-        if !IsCurrentCookieVisible()
-            break
-        if (A_Index = 2) {
-            LogLine("Sell Shelf: still held — nudging right 90ms and retrying E (2/2)...")
-            HoldWalkMs(Cfg.rightKey, 90)
-            Stats.shelfNudgeMs := 90
-            SleepCheck(30)
-        } else {
-            LogLine("Sell Shelf: cookie still held — retrying E (1/2)...")
-            SleepCheck(180)
-        }
-        TapKey(Cfg.interactKey)
-        SleepCheck(200)
-    }
-    if IsCurrentCookieVisible()
-        return false
-    Stats.cookiesSold += 1
-    return true
+    CaptureFrame("shelf_miss")
+    return false
+}
+
+DepositToSellShelf() {
+    global Stats
+    Stats.shelfOffsetX := 0
+    Stats.shelfOffsetZ := 0
+    Stats.phase := "shelf"
+    WriteState()
+    dx := 0
+    ok := PlaceHeldCookieOnSellShelf(&dx, true)
+    Stats.shelfOffsetX := dx
+    return ok
 }
 
 HandleHighValueCookie(val, devOnly := false, fromLeftover := false, cookieDesc := "") {
@@ -885,6 +913,7 @@ TeleportToBakery() {
             if !open {
                 if RegExMatch(tpDbg, "i)disconnect|error\s*code|reconnect|different\s*device")
                     MarkSessionRestarted("disconnect modal detected")
+                DismissStrayBakeryModal()
                 LogLine("Teleport menu did not open — retrying (" A_Index "/4, round " round ") [" tpDbg "]...")
                 SleepCheck(400)
                 open := IsTeleportMenuOpen(&tpDbg)
@@ -1122,6 +1151,8 @@ PromptTextMatches(name, box) {
         pat := (name = "Dough") ? "i)d[o0][uv][gqch]h?|tak[e3c]\s*d[o0][uv]"
             : (name = "Cutter") ? "i)c[uv]tt?[e3c]r|\bc[uv][tl1!i]\b|c[o0]{2}k[e3c]|tak[e3c]\s*c[o0]{2}k"
             : (name = "Oven") ? "i)[o0][uv][e3c]n|\bb[a4]k[e3c]\b"
+            : (name = "Shelf") ? "i)(?:s[e3]ll\s*sh[e3]lf|\bsh[e3]lf\b|pl[a4]c[e3])"
+            : (name = "Helpers") ? "i)(?:bakery\s*help|helper)"
             : "i)d[e3c]c[o0]r"
         return RegExMatch(txt, pat) > 0
     }
@@ -1130,7 +1161,7 @@ PromptTextMatches(name, box) {
 
 PromptBoxesInBitmap(pBmp, bw, bh) {
     rx0 := 0, rx1 := Round(bw * 0.99)
-    ry0 := Round(bh * 0.24), ry1 := Round(bh * 0.78)
+    ry0 := Round(bh * 0.22), ry1 := Round(bh * 0.68)
     step := Max(3, Round(bw / 256))
     cols := (rx1 - rx0) // step, rows := (ry1 - ry0) // step
     if (cols < 20 || rows < 10)
@@ -1236,7 +1267,7 @@ PromptBoxesInBitmap(pBmp, bw, bh) {
         x0 := (rx0 + left * step) / bw, x1 := (rx0 + right * step) / bw
         y0 := (ry0 + cand.r0 * step) / bh, y1 := (ry0 + (cand.r0 + cand.bh) * step) / bh
         out.Push({x: x0, y: y0, w: x1 - x0, h: y1 - y0, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, fill: cand.fill, mx: ccx, my: ccy, bw: cand.bw, bh: cand.bh, score: cand.score})
-        if (out.Length >= 3)
+        if (out.Length >= 4)
             break
     }
     return out
@@ -1284,15 +1315,96 @@ ResetToOvenForRareCookie(devSummary, &loopsSinceReset) {
     TeleportToOvenAligned(&loopsSinceReset)
 }
 
+AlignDoughAfterWalkBack(&loopsSinceReset) {
+    global Stats
+    if !Cfg.alignEnabled
+        return -1
+    if AlignStation("Dough")
+        return 1
+    DismissStrayBakeryModal()
+    if AlignStation("Dough")
+        return 1
+
+    ; Walk-back usually lands slightly short (right) and/or back (south) of Dough: probe left & forward to snap back onto the prompt.
+    curX := 0, curZ := 0
+    probes := [[-90, 0], [0, 85], [-90, 85], [-175, 85], [-175, 0], [85, 85]]
+    for off in probes {
+        CheckFlags()
+        dx := off[1] - curX, dz := off[2] - curZ
+        if (dz != 0)
+            HoldWalkMs(dz > 0 ? Cfg.forwardKey : Cfg.backKey, Abs(dz))
+        if (dx != 0)
+            HoldWalkMs(dx > 0 ? Cfg.rightKey : Cfg.leftKey, Abs(dx))
+        curX := off[1], curZ := off[2]
+        SleepCheck(90)
+        p := LocatePrompt("Dough", Cfg.alignDoughX, Cfg.alignDoughY, 0.36, 0.24, true)
+        if p {
+            if Cfg.trace
+                LogLine(Format("Walk-back: recovered Dough prompt at probe ({}ms, {}ms) — aligning.", curX, curZ))
+            return AlignStation("Dough")
+        }
+    }
+
+    if !IsCurrentCookieVisible() {
+        LogLine("Walk-back lost Dough prompt after probing — teleport-resetting cleanly before Station 1.")
+        try Webhook.Event("BakeryRetry", "Bakery: Walk-back drift reset", "Could not re-locate Dough after walk-back — teleport-resetting instead of walking blind.", 0xFAA61A, false, 45, false, "", "BakeryRetry:walkback")
+        TeleportToBakery()
+        SetupCamera()
+        if (Cfg.equipAxe && !AxeEquipped)
+            EquipAxe()
+        WalkToDoughStation()
+        loopsSinceReset := 0
+        return AlignStation("Dough")
+    }
+    return 0
+}
+
+DismissStrayBakeryModal() {
+    hwnd := BakeryHwnd()
+    if !hwnd
+        return false
+    hasModal() {
+        WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " hwnd
+        txt := OcrRectPadded(Round(cx + cw * 0.20), Round(cy + ch * 0.18), Round(cw * 0.60), Round(ch * 0.56), 1.5, 16)
+        return RegExMatch(txt, "i)(?:\d+\s*/\s*\d+\s*collect|bakery\s*[il1]nd[e3]x|unequip|cookie\s*cut.*\bsell\s*sh[e3]lf)") > 0
+    }
+    try {
+        if !hasModal()
+            return false
+        LogLine("Closing stray modal blocking screen...")
+        ClickClientFrac(0.781, 0.317)
+        SleepCheck(280)
+        if hasModal() {
+            ClickClientFrac(0.768, 0.220)
+            SleepCheck(250)
+        }
+        return true
+    }
+    return false
+}
+
 WalkLeftToDoughStation() {
     global Stats
-    extraLeft := Stats.HasOwnProp("shelfNudgeMs") ? Stats.shelfNudgeMs : 0
-    Stats.shelfNudgeMs := 0
-    totalLeft := Max(100, Cfg.shelfStepMs + Cfg.decorStepMs + Cfg.ovenStepMs + Cfg.cutterStepMs + Cfg.walkBackPadMs + extraLeft)
-    netFwd := Cfg.cutterForwardMs - Cfg.ovenBackMs + Cfg.ovenForwardMs - Cfg.decorBackMs + Cfg.decorForwardMs - Cfg.shelfBackMs + Cfg.shelfForwardMs
-    backClear := 150 + Max(0, netFwd - 95)
-    fwdReturn := Max(80, backClear - (netFwd - 25))
-    HoldWalkMs(Cfg.backKey, backClear)
+    baseX := Cfg.shelfStepMs + Cfg.decorStepMs + Cfg.ovenStepMs + Cfg.cutterStepMs
+    extraX := Stats.HasOwnProp("shelfOffsetX") ? Stats.shelfOffsetX : 0
+    trimX := Stats.HasOwnProp("decorTrimX") ? Stats.decorTrimX : 0
+    trackedX := (Stats.HasOwnProp("loopDx") && Stats.loopDx > 600) ? Stats.loopDx : (baseX + trimX + extraX)
+    totalLeft := Max(100, Min(1850, trackedX + Cfg.walkBackPadMs))
+
+    baseZ := Cfg.cutterForwardMs - Cfg.ovenBackMs + Cfg.ovenForwardMs - Cfg.decorBackMs + Cfg.decorForwardMs - Cfg.shelfBackMs + Cfg.shelfForwardMs
+    curZ := (Stats.HasOwnProp("loopDz") && Abs(Stats.loopDz) <= 500) ? Stats.loopDz : baseZ
+    ; Stay ~105ms south of counter line while walking left (never push all the way back into Bakery Index).
+    backClear := Max(0, Min(135, 105 + curZ))
+    fwdReturn := Max(50, Min(320, -(curZ - backClear) + 20))
+
+    if Cfg.trace
+        LogLine(Format("TRACE Walk-back: left={}ms (tracked={}ms) back={}ms fwd={}ms (curZ={}ms)", totalLeft, Stats.loopDx, backClear, fwdReturn, curZ))
+
+    Stats.shelfOffsetX := 0
+    Stats.shelfOffsetZ := 0
+    Stats.decorTrimX := 0
+    if (backClear > 0)
+        HoldWalkMs(Cfg.backKey, backClear)
     HoldWalkMs(Cfg.leftKey, totalLeft)
     HoldWalkMs(Cfg.forwardKey, fwdReturn)
     SleepCheck(150)
@@ -1404,7 +1516,14 @@ IsHelpersPopupOpen() {
     try {
         WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " hwnd
         txt := OcrRectPadded(Round(cx + cw * 0.18), Round(cy + ch * 0.25), Round(cw * 0.64), Round(ch * 0.43), 1.5, 16)
-        if RegExMatch(txt, "i)(?:bakery\s*help|sell\s*shelf|dough\s*station|cookie\s*cut|decoration\s*st|unequip|\bequip\b)")
+        if RegExMatch(txt, "i)unequip")
+            return true
+        hits := 0
+        for pat in ["i)bakery\s*help", "i)sell\s*shelf", "i)dough\s*station", "i)cookie\s*cut", "i)decoration\s*st", "i)\bequip\b"] {
+            if RegExMatch(txt, pat)
+                hits += 1
+        }
+        if (hits >= 2)
             return true
         if Cfg.trace
             LogLine("TRACE Helpers popup miss [" RegExReplace(txt, "[\r\n]+", " | ") "]")
@@ -1604,12 +1723,13 @@ CutterPromptState() {
 }
 
 WaitDecoratingDone() {
+    waitCeil := Max(Cfg.decorWaitMs, 4500)
     tStart := A_TickCount
-    tEnd := tStart + Cfg.decorWaitMs
+    tEnd := tStart + waitCeil
     retries := 0
     promptCleared := false
     while (retries < 2) {
-        SleepCheck(Min(500, Cfg.decorWaitMs))
+        SleepCheck(Min(500, waitCeil))
         if !IsDecoratePromptVisible() {
             promptCleared := true
             break
@@ -1625,22 +1745,22 @@ WaitDecoratingDone() {
         try Webhook.Event("BakeryRetry", "Bakery: Decor start retry", "Decorate prompt stayed visible — retried E (" retries "/2).", 0xFAA61A, false, 45, false, "", "BakeryRetry:decor")
         TapKey(Cfg.interactKey)
         tStart := A_TickCount
-        tEnd := tStart + Cfg.decorWaitMs
+        tEnd := tStart + waitCeil
     }
     if !promptCleared {
-        SleepCheck(Min(500, Cfg.decorWaitMs))
+        SleepCheck(Min(500, waitCeil))
         if IsDecoratePromptVisible() {
             LogLine("Decor: 'Decorate' prompt never cleared after 2 retries — cookie was not decorated.")
             return false
         }
     }
-    remInit := Min(2200, Cfg.decorWaitMs) - (A_TickCount - tStart)
+    remInit := Min(2200, waitCeil) - (A_TickCount - tStart)
     if (remInit > 0)
         SleepCheck(remInit)
     while (A_TickCount < tEnd) {
         CheckFlags()
         pct := DecorPromptDarkPct()
-        if (pct >= 0.08) {
+        if (pct >= 0.11) {
             if Cfg.trace
                 LogLine(Format("TRACE Decor Take ready at {}ms (dark={:.1f}%)", A_TickCount - tStart, pct * 100))
             return true
@@ -1648,7 +1768,7 @@ WaitDecoratingDone() {
         Sleep 20
     }
     if Cfg.trace
-        LogLine("TRACE Decor wait hit ceiling (" Cfg.decorWaitMs "ms)")
+        LogLine("TRACE Decor wait hit ceiling (" waitCeil "ms)")
     return false
 }
 
@@ -1675,7 +1795,7 @@ DecorPromptDarkPct() {
     } catch {
         return 0.0
     }
-    rx := Round(cx + cw * 0.26), ry := Round(cy + ch * 0.29)
+    rx := Round(cx + cw * 0.40), ry := Round(cy + ch * 0.28)
     rw := Max(4, Round(cw * 0.20)), rh := Max(4, Round(ch * 0.12))
     hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
     pBmp := 0
@@ -1705,6 +1825,18 @@ DecorPromptDarkPct() {
     return tot > 0 ? dark / tot : 0.0
 }
 
+IsOvenTakeOutVisible() {
+    hwnd := BakeryHwnd()
+    if !hwnd
+        return false
+    try {
+        WinGetClientPos &cx, &cy, &cw, &ch, "ahk_id " hwnd
+        txt := OcrRectPadded(Round(cx + cw * 0.34), Round(cy + ch * 0.33), Round(cw * 0.32), Round(ch * 0.21), 2.5, 16)
+        return RegExMatch(txt, "i)t[a4]k[e3c]\s*[o0][uv]t") > 0
+    }
+    return false
+}
+
 WaitOvenPerfect(timeoutMs := 12000) {
     SleepCheck(50)
     tStart := A_TickCount
@@ -1713,37 +1845,55 @@ WaitOvenPerfect(timeoutMs := 12000) {
     mid1 := false, mid2 := false
     retries := 0
     nextRetry := 1400
-    while (A_TickCount < tEnd) {
-        CheckFlags()
-        elapsed := A_TickCount - tStart
-        if !zone {
-            zone := FindOvenGreenZone(false)
-            if zone
-                LogLine(Format("Oven: zone locked x=({:.4f}..{:.4f}) y=({:.4f}..{:.4f}) cols={} t={}ms", zone.fx0, zone.fx1, zone.fyS, zone.fyE, zone.cols, elapsed))
-            else if (retries < 2 && elapsed >= nextRetry) {
-                retries += 1
-                Stats.retries += 1
-                nextRetry := elapsed + 1400
-                LogLine("Oven: baking bar not detected yet — retrying E (" retries "/2)...")
-                try Webhook.Event("BakeryRetry", "Bakery: Oven start retry", "Baking bar not detected — retried E (" retries "/2).", 0xFAA61A, false, 45, false, "", "BakeryRetry:oven_start")
-                AlignStation("Oven", retries = 1)
-                TapKey(Cfg.interactKey)
+    highResTimer := false
+    try {
+        highResTimer := (DllCall("winmm\timeBeginPeriod", "uint", 1) = 0)
+        while (A_TickCount < tEnd) {
+            CheckFlags()
+            elapsed := A_TickCount - tStart
+            if !zone {
+                zone := FindOvenGreenZone(false)
+                if zone
+                    LogLine(Format("Oven: zone locked x=({:.4f}..{:.4f}) y=({:.4f}..{:.4f}) cols={} t={}ms", zone.fx0, zone.fx1, zone.fyS, zone.fyE, zone.cols, elapsed))
+                else if (retries < 2 && elapsed >= nextRetry) {
+                    zone := FindOvenGreenZone(true)
+                    if zone {
+                        LogLine(Format("Oven: zone locked (relaxed) x=({:.4f}..{:.4f}) y=({:.4f}..{:.4f}) cols={} t={}ms", zone.fx0, zone.fx1, zone.fyS, zone.fyE, zone.cols, elapsed))
+                    } else if IsOvenTakeOutVisible() {
+                        ; Baking already started ("Take Out" prompt up) — do not re-tap E or walk off probing.
+                        retries += 1
+                        nextRetry := elapsed + 1400
+                        if Cfg.trace
+                            LogLine("TRACE Oven: Take Out prompt already visible — keeping wait without retrying E.")
+                    } else {
+                        retries += 1
+                        Stats.retries += 1
+                        nextRetry := elapsed + 1400
+                        LogLine("Oven: baking bar not detected yet — retrying E (" retries "/2)...")
+                        try Webhook.Event("BakeryRetry", "Bakery: Oven start retry", "Baking bar not detected — retried E (" retries "/2).", 0xFAA61A, false, 45, false, "", "BakeryRetry:oven_start")
+                        AlignStation("Oven", retries = 1)
+                        TapKey(Cfg.interactKey)
+                    }
+                }
+            } else {
+                hitX := OvenSliderInZone(zone, false)
+                if (hitX >= 0) {
+                    LogLine(Format("Oven: slider hit at fx={:.4f} (zone {:.4f}..{:.4f}) t={}ms", hitX, zone.fx0, zone.fx1, elapsed))
+                    return {ok: true, zoneMid: (zone.fx0 + zone.fx1) / 2, zoneY0: zone.fyS, zoneCols: zone.cols}
+                }
             }
-        } else {
-            hitX := OvenSliderInZone(zone, false)
-            if (hitX >= 0) {
-                LogLine(Format("Oven: slider hit at fx={:.4f} (zone {:.4f}..{:.4f}) t={}ms", hitX, zone.fx0, zone.fx1, elapsed))
-                return {ok: true, zoneMid: (zone.fx0 + zone.fx1) / 2, zoneY0: zone.fyS, zoneCols: zone.cols}
+            if (!mid1 && elapsed >= 1000) {
+                mid1 := true
+                CaptureFrame("st3_oven_mid_1")
+            } else if (!mid2 && elapsed >= 2200) {
+                mid2 := true
+                CaptureFrame("st3_oven_mid_2")
             }
+            Sleep 4
         }
-        if (!mid1 && elapsed >= 1000) {
-            mid1 := true
-            CaptureFrame("st3_oven_mid_1")
-        } else if (!mid2 && elapsed >= 2200) {
-            mid2 := true
-            CaptureFrame("st3_oven_mid_2")
-        }
-        Sleep 10
+    } finally {
+        if highResTimer
+            DllCall("winmm\timeEndPeriod", "uint", 1)
     }
     if Cfg.trace
         LogLine("TRACE Oven timeout (zoneLocked=" (zone ? "1" : "0") ")")
@@ -1764,16 +1914,24 @@ FindOvenGreenZone(relaxed := false) {
     if (cw < 200 || ch < 150 || !EnsureGdip())
         return 0
     rx := Round(cx + cw * 0.05), ry := Round(cy + ch * 0.105)
-    rw := Max(4, Round(cw * 0.948)), rh := Max(4, Round(ch * (relaxed ? 0.185 : 0.275)))
+    rw := Max(4, Round(cw * 0.948)), rh := Max(4, Round(ch * 0.275))
     cardX0 := Round(cw * 0.680) - (rx - cx)
     cardX1 := Round(cw * 0.870) - (rx - cx)
     hbm := OCR.CreateHBitmap(rx, ry, rw, rh, 0, 1)
     pBmp := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
         return 0
+    rect := Buffer(16, 0), bmd := Buffer(A_PtrSize = 8 ? 32 : 24, 0)
+    NumPut("int", 0, "int", 0, "int", rw, "int", rh, rect, 0)
+    if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd) {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+        return 0
+    }
     try {
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
         minRun := Max(16, Round(ch * 0.026))
-        minCols := 6
+        minCols := relaxed ? Max(4, Round(cw * 0.0048)) : Max(5, Round(cw * 0.0055))
         cands := []
         curStart := -1, curEnd := -1, curSumYS := 0, curSumYE := 0, curCols := 0
         x := 0
@@ -1785,25 +1943,25 @@ FindOvenGreenZone(relaxed := false) {
                 x := cardX1 + 2
                 continue
             }
-            run := 0, maxRun := 0, rStart := 0, bYS := 0, bYE := 0
+            gRun := 0, maxRun := 0, rStart := 0, bYS := 0, bYE := 0
+            ptr := scan0 + x * 4
             y := 0
             while (y < rh) {
-                argb := 0
-                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
-                    r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-                    if (g >= 180 && (g - r) >= 45 && (g - b) >= 70) {
-                        if (run = 0)
-                            rStart := y
-                        run += 1
-                        if (run > maxRun) {
-                            maxRun := run
-                            bYS := rStart
-                            bYE := y
-                        }
-                    } else {
-                        run := 0
+                argb := NumGet(ptr, "uint")
+                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                if (g >= 180 && (g - r) >= 45 && (g - b) >= 70) {
+                    if (gRun = 0)
+                        rStart := y
+                    gRun += 1
+                    if (gRun > maxRun) {
+                        maxRun := gRun
+                        bYS := rStart
+                        bYE := y
                     }
+                } else {
+                    gRun := 0
                 }
+                ptr += stride
                 y += 1
             }
             if (maxRun >= minRun) {
@@ -1823,12 +1981,12 @@ FindOvenGreenZone(relaxed := false) {
         if (curCols >= minCols)
             cands.Push({x0: curStart, x1: curEnd, yS: Round(curSumYS / curCols), yE: Round(curSumYE / curCols), cols: curCols})
         bestCols := 0, best := 0
-        maxBorderDy := Max(6, Round(ch * 0.012))
+        maxBorderDy := Max(6, Round(ch * 0.014))
         sideOff := Max(6, Round(cw * 0.008))
         for cand in cands {
             if (cand.cols <= bestCols)
                 continue
-            if !OvenCandHasBarFrame(pBmp, rw, rh, cand, maxBorderDy, sideOff)
+            if !OvenCandHasBarFrame(scan0, stride, rw, rh, cand, maxBorderDy, sideOff)
                 continue
             bestCols := cand.cols
             best := cand
@@ -1844,29 +2002,34 @@ FindOvenGreenZone(relaxed := false) {
             cx: cx, cw: cw, cols: best.cols
         }
     } finally {
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
         DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
     }
 }
 
-OvenCandHasBarFrame(pBmp, rw, rh, cand, maxBorderDy := 8, sideOff := 8) {
+IsOvenBarBorderPx(r, g, b) {
+    if (r <= 115 && g <= 95 && b <= 95 && (r + g + b) <= 245)
+        return true
+    ; Scaled/anti-aliased maroon-brown bar outline against warm orange flame/bar background.
+    return (r <= 175 && g <= 90 && b <= 85 && (r - g) >= 50 && (r + g + b) <= 305)
+}
+
+OvenCandHasBarFrame(scan0, stride, rw, rh, cand, maxBorderDy := 8, sideOff := 8) {
     midX := (cand.x0 + cand.x1) // 2
     midY := (cand.yS + cand.yE) // 2
+    xs := [Min(rw - 1, cand.x0 + 2), midX, Max(0, cand.x1 - 2)]
     topDark := false, botDark := false
     dy := 1
     while (dy <= maxBorderDy) {
-        if (!topDark && cand.yS - dy >= 0) {
-            argb := 0
-            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", midX, "int", cand.yS - dy, "uint*", &argb) = 0) {
-                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-                if (r <= 110 && g <= 90 && b <= 95 && (r + g + b) <= 230)
+        for px in xs {
+            if (!topDark && cand.yS - dy >= 0) {
+                argb := NumGet(scan0 + (cand.yS - dy) * stride + px * 4, "uint")
+                if IsOvenBarBorderPx((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF)
                     topDark := true
             }
-        }
-        if (!botDark && cand.yE + dy < rh) {
-            argb := 0
-            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", midX, "int", cand.yE + dy, "uint*", &argb) = 0) {
-                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-                if (r <= 110 && g <= 90 && b <= 95 && (r + g + b) <= 230)
+            if (!botDark && cand.yE + dy < rh) {
+                argb := NumGet(scan0 + (cand.yE + dy) * stride + px * 4, "uint")
+                if IsOvenBarBorderPx((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF)
                     botDark := true
             }
         }
@@ -1876,15 +2039,13 @@ OvenCandHasBarFrame(pBmp, rw, rh, cand, maxBorderDy := 8, sideOff := 8) {
     }
     if (!topDark || !botDark)
         return false
-    for sx in [cand.x0 - sideOff, cand.x1 + sideOff] {
+    for sx in [cand.x0 - sideOff, cand.x0 - sideOff - 4, cand.x1 + sideOff, cand.x1 + sideOff + 4] {
         if (sx < 0 || sx >= rw)
             continue
-        argb := 0
-        if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", sx, "int", midY, "uint*", &argb) = 0) {
-            r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-            if (r >= 210 && g >= 150 && b <= 105)
-                return true
-        }
+        argb := NumGet(scan0 + midY * stride + sx * 4, "uint")
+        r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+        if (r >= 210 && g >= 150 && b <= 110)
+            return true
     }
     return false
 }
@@ -1894,23 +2055,29 @@ OvenSliderInZone(zone, relaxed := false) {
         return -1
     rw := Max(2, zone.x1 - zone.x0 + 1)
     rh := Max(4, zone.yE - zone.yS + 1)
-    startX := Min(rw - 1, Max(0, Round((zone.x1 - zone.x0) * 0.20)))
+    startX := Min(rw - 1, Max(0, Round((zone.x1 - zone.x0) * 0.10)))
     hbm := OCR.CreateHBitmap(zone.x0, zone.yS, rw, rh, 0, 1)
     pBmp := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
         return -1
+    rect := Buffer(16, 0), bmd := Buffer(A_PtrSize = 8 ? 32 : 24, 0)
+    NumPut("int", 0, "int", 0, "int", rw, "int", rh, rect, 0)
+    if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd) {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+        return -1
+    }
     try {
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
         rows := relaxed ? [0, Min(rh - 1, 1), rh // 2, Max(0, rh - 2), rh - 1] : [Min(rh - 1, 2), rh // 2, Max(0, rh - 3)]
         x := startX
         while (x < rw) {
             hits := 0
             for ry in rows {
-                argb := 0
-                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", ry, "uint*", &argb) = 0) {
-                    r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
-                    if (r >= 225 && g >= 225 && b >= 225)
-                        hits += 1
-                }
+                argb := NumGet(scan0 + ry * stride + x * 4, "uint")
+                r := (argb >> 16) & 0xFF, g := (argb >> 8) & 0xFF, b := argb & 0xFF
+                if (r >= 218 && g >= 218 && b >= 218)
+                    hits += 1
             }
             if (hits >= (relaxed ? 3 : 2))
                 return (zone.x0 + x - zone.cx) / zone.cw
@@ -1918,6 +2085,7 @@ OvenSliderInZone(zone, relaxed := false) {
         }
         return -1
     } finally {
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
         DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
     }
 }
@@ -3398,7 +3566,7 @@ WalkDoughToDecorAndEnsureDecorated() {
     HoldWalkMs(Cfg.rightKey, Max(100, Cfg.cutterStepMs + Cfg.ovenStepMs + Cfg.decorStepMs))
     HoldWalkMs(Cfg.forwardKey, 150 + decorZOffset)
     SleepCheck(120)
-    AlignStation("Decor", true)
+    AlignStation("Decor", false)
     if (ForceDecorLeftover || IsDecoratePromptVisible()) {
         LogLine("Leftover recovery: decorating cookie at Decor before Helpers/Counter...")
         TapKey(Cfg.interactKey)
@@ -3451,7 +3619,7 @@ ClearLeftoverCookieFromDough() {
     HoldWalkMs(Cfg.rightKey, Max(100, Cfg.cutterStepMs + Cfg.ovenStepMs + Cfg.decorStepMs))
     HoldWalkMs(Cfg.forwardKey, 150 + decorZOffset)
     SleepCheck(120)
-    AlignStation("Decor", true)
+    AlignStation("Decor", false)
     didDecor := false
     if (ConsecClearFails >= 1 || ForceDecorLeftover || IsDecoratePromptVisible()) {
         LogLine("Leftover clear: decorating cookie at Decor...")
@@ -3460,50 +3628,24 @@ ClearLeftoverCookieFromDough() {
         TapKey(Cfg.interactKey)
         SleepCheck(220)
     }
-    HoldWalkMs(Cfg.backKey, Cfg.shelfBackMs)
-    HoldWalkMs(Cfg.rightKey, Cfg.shelfStepMs)
-    HoldWalkMs(Cfg.forwardKey, Cfg.shelfForwardMs)
-    SleepCheck(120)
-    TapKey(Cfg.interactKey)
-    SleepCheck(Cfg.afterShelfMs)
-    if IsCurrentCookieVisible() {
-        SleepCheck(200)
-        TapKey(Cfg.interactKey)
-        SleepCheck(220)
-    }
-    if IsCurrentCookieVisible() {
-        HoldWalkMs(Cfg.rightKey, 90)
-        SleepCheck(60)
-        TapKey(Cfg.interactKey)
-        SleepCheck(250)
-    }
-    if !IsCurrentCookieVisible() {
+    dx := 0
+    if PlaceHeldCookieOnSellShelf(&dx, false) {
         ConsecClearFails := 0
         ForceDecorLeftover := false
         LogLine("Recovered: " (didDecor ? "decorated and " : "") "deposited leftover cookie on Sell Shelf.")
         return true
     }
     if !didDecor {
-        HoldWalkMs(Cfg.leftKey, Cfg.shelfStepMs + 90)
-        HoldWalkMs(Cfg.forwardKey, Cfg.shelfBackMs)
+        HoldWalkMs(Cfg.leftKey, Cfg.shelfStepMs + dx)
+        HoldWalkMs(Cfg.forwardKey, Max(0, Cfg.shelfBackMs - Cfg.shelfForwardMs))
         SleepCheck(120)
         AlignStation("Decor", true)
         TapKey(Cfg.interactKey)
         WaitDecoratingDone()
         TapKey(Cfg.interactKey)
         SleepCheck(220)
-        HoldWalkMs(Cfg.backKey, Cfg.shelfBackMs)
-        HoldWalkMs(Cfg.rightKey, Cfg.shelfStepMs)
-        HoldWalkMs(Cfg.forwardKey, Cfg.shelfForwardMs)
-        SleepCheck(120)
-        TapKey(Cfg.interactKey)
-        SleepCheck(Cfg.afterShelfMs)
-        if IsCurrentCookieVisible() {
-            SleepCheck(200)
-            TapKey(Cfg.interactKey)
-            SleepCheck(250)
-        }
-        if !IsCurrentCookieVisible() {
+        dx2 := 0
+        if PlaceHeldCookieOnSellShelf(&dx2, false) {
             ConsecClearFails := 0
             ForceDecorLeftover := false
             LogLine("Recovered: decorated and deposited leftover cookie.")
@@ -3922,8 +4064,19 @@ TapKey(key) {
 }
 
 HoldWalkMs(key, ms) {
+    global Stats
     if (ms <= 0)
         return
+    if IsSet(Stats) {
+        if (key = Cfg.rightKey)
+            Stats.loopDx += ms
+        else if (key = Cfg.leftKey)
+            Stats.loopDx -= ms
+        else if (key = Cfg.forwardKey)
+            Stats.loopDz += ms
+        else if (key = Cfg.backKey)
+            Stats.loopDz -= ms
+    }
     HoldKeyMs(key, Max(1, Round(ms * Cfg.walkScale)))
 }
 
@@ -4120,9 +4273,9 @@ LoadBakerySettings() {
         ["decorBackMs",       "DecorBackMs",       190],
         ["decorStepMs",       "DecorStepMs",       315],
         ["decorForwardMs",    "DecorForwardMs",    210],
-        ["decorWaitMs",       "DecorWaitMs",       3600],
-        ["shelfBackMs",       "ShelfBackMs",       150],
-        ["shelfStepMs",       "ShelfStepMs",       220],
+        ["decorWaitMs",       "DecorWaitMs",       4500],
+        ["shelfBackMs",       "ShelfBackMs",       185],
+        ["shelfStepMs",       "ShelfStepMs",       255],
         ["shelfForwardMs",    "ShelfForwardMs",    0],
         ["afterShelfMs",      "AfterShelfMs",      350],
         ["walkBackPadMs",     "WalkBackPadMs",     0],

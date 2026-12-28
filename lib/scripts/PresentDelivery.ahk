@@ -1323,6 +1323,16 @@ ReturnToSnow() {
 }
 
 TeleportToSnow() {
+    TeleportToChristmasSubZone("snow")
+}
+
+TeleportToEggZone() {
+    TeleportToChristmasSubZone("egg")
+}
+
+TeleportToChristmasSubZone(which := "snow") {
+    isEgg := (which = "egg")
+    label := isEgg ? "2027 Event" : "Snow"
     Hold([])
     EnsureRobloxFocus()
     if PdStkHasAnyUiOpen()
@@ -1344,25 +1354,25 @@ TeleportToSnow() {
             Nap(320)
             open := MenuOpen()
         }
-        if !open && EggVisible() {
+        if !open && (EggVisible() || (isEgg && A_Index >= 2)) {
             LeaveEgg()
             Tap("t")
             Nap(350)
             open := MenuOpen()
         }
         if !open {
-            LogLine("Teleport menu did not open for Snow - retrying (" A_Index "/4)...")
-            CaptureFrame("snow_tp_blocked_" A_Index)
+            LogLine("Teleport menu did not open for " label " - retrying (" A_Index "/4)...")
+            CaptureFrame((isEgg ? "egg" : "snow") "_tp_blocked_" A_Index)
             FlushFrames()
             Nap(250)
             continue
         }
-        CaptureFrame("snow_tp_menu_" A_Index)
-        pos := FindSnowballButton()
+        CaptureFrame((isEgg ? "egg" : "snow") "_tp_menu_" A_Index)
+        pos := FindChristmasEventSubButton(which)
         if !pos
-            pos := {x: Cfg.snowBtnX, y: Cfg.snowBtnY, src: "fallback"}
+            pos := isEgg ? {x: Cfg.eggBtnX, y: Cfg.eggBtnY, src: "fallback"} : {x: Cfg.snowBtnX, y: Cfg.snowBtnY, src: "fallback"}
         r := GameRect()
-        LogLine(Format("Clicking Snowball teleport ({}) at ({:.4f}, {:.4f})...", pos.src, pos.x, pos.y))
+        LogLine(Format("Clicking {} teleport ({}) at ({:.4f}, {:.4f})...", label, pos.src, pos.x, pos.y))
         ClickAt(r.x + r.w * pos.x, r.y + r.h * pos.y)
         Nap(Cfg.loadMs)
         stillOpen := MenuOpen()
@@ -1372,23 +1382,31 @@ TeleportToSnow() {
         }
         if !stillOpen {
             St.pos := 0
-            LogLine("Teleported to Snow zone.")
-            CaptureFrame("snow_after_tp")
+            LogLine("Teleported to " label " zone.")
+            CaptureFrame((isEgg ? "egg" : "snow") "_after_tp")
             FlushFrames()
             return
         }
-        LogLine("Teleport menu still open after clicking Snowball - retrying (" A_Index "/4)...")
-        CaptureFrame("snow_tp_miss_" A_Index)
+        LogLine("Teleport menu still open after clicking " label " - retrying (" A_Index "/4)...")
+        CaptureFrame((isEgg ? "egg" : "snow") "_tp_miss_" A_Index)
         FlushFrames()
         Tap("t")
         Nap(220)
     }
-    throw Error("Could not confirm teleport to Snow after 4 tries.")
+    throw Error("Could not confirm teleport to " label " after 4 tries.")
 }
 
-; Finds the Christmas Event green "Teleport" button, then locates the white/ice-blue Snowball icon
-; immediately to the left of the golden Bakery coin icon. Works across resolutions/aspect ratios.
 FindSnowballButton() {
+    return FindChristmasEventSubButton("snow")
+}
+
+FindEggZoneButton() {
+    return FindChristmasEventSubButton("egg")
+}
+
+; Finds the Christmas Event green "Teleport" button, then locates the Bakery coin and either
+; the white/ice-blue Snowball icon (left) or the 2027 Event icon (right).
+FindChristmasEventSubButton(which := "snow") {
     if !EnsureGdip()
         return 0
     r := GameRect()
@@ -1458,8 +1476,8 @@ FindSnowballButton() {
             tpTop -= 2
         }
 
-        ; 3) Locate golden Bakery coin directly above the right half of Teleport button
-        cx0 := Round(tpL + tpW * 0.50), cx1 := tpR + 6
+        ; 3) Locate golden Bakery coin directly above the middle/right of the Teleport button
+        cx0 := Round(tpL + tpW * 0.45), cx1 := tpR + 6
         cy0 := Max(0, Round(tpTop - r.h * 0.11)), cy1 := tpTop
         cSumX := 0, cSumY := 0, cHits := 0
         cMinX := cx1, cMinY := cy1, cMaxY := cy0
@@ -1486,8 +1504,8 @@ FindSnowballButton() {
         }
 
         ; 4) Locate white/ice-blue Snowball icon directly to the left of the coin
-        sbX0 := (cHits >= 20) ? Max(tpL, Round(cMinX - tpW * 0.42)) : Round(tpL + tpW * 0.45)
-        sbX1 := (cHits >= 20) ? Max(sbX0 + 4, cMinX - 2) : Round(tpL + tpW * 0.78)
+        sbX0 := (cHits >= 20) ? Max(tpL, Round(cMinX - tpW * 0.42)) : Round(tpL + tpW * 0.25)
+        sbX1 := (cHits >= 20) ? Max(sbX0 + 4, cMinX - 2) : Round(tpL + tpW * 0.52)
         sbY0 := (cHits >= 20) ? Max(0, cMinY - 3) : Max(0, Round(tpTop - r.h * 0.055))
         sbY1 := (cHits >= 20) ? Min(tpTop - 1, cMaxY + 3) : (tpTop - 2)
         sbSumX := 0, sbSumY := 0, sbHits := 0
@@ -1505,12 +1523,27 @@ FindSnowballButton() {
             }
             y += 1
         }
+
+        if (which = "egg") {
+            if (cHits >= 20 && sbHits >= 20) {
+                coinCx := cSumX / cHits, coinCy := cSumY / cHits
+                sbCx := sbSumX / sbHits, sbCy := sbSumY / sbHits
+                dx := coinCx - sbCx
+                return {x: Round((coinCx + dx) / r.w, 4), y: Round(((coinCy + sbCy) / 2) / r.h, 4), src: "auto"}
+            }
+            if (cHits >= 20) {
+                coinCx := cSumX / cHits, coinCy := cSumY / cHits
+                return {x: Round((coinCx + tpW * 0.246) / r.w, 4), y: Round(coinCy / r.h, 4), src: "coin-offset"}
+            }
+            return {x: Round((tpR - tpW * 0.090) / r.w, 4), y: Round((tpTop - r.h * 0.023) / r.h, 4), src: "tp-offset"}
+        }
+
         if (sbHits >= 20)
             return {x: Round((sbSumX / sbHits) / r.w, 4), y: Round((sbSumY / sbHits) / r.h, 4), src: "auto"}
         if (cHits >= 20) {
             coinCx := cSumX / cHits
             coinCy := cSumY / cHits
-            return {x: Round((coinCx - tpW * 0.256) / r.w, 4), y: Round(coinCy / r.h, 4), src: "coin-offset"}
+            return {x: Round((coinCx - tpW * 0.246) / r.w, 4), y: Round(coinCy / r.h, 4), src: "coin-offset"}
         }
         return 0
     } finally {
@@ -2408,15 +2441,23 @@ PdStkEnsureOpening(&stkCfgOut := 0) {
     return stkCfg.openAll ? "opened" : "single"
 }
 
+; Route in Roblox studs from the 2027 Event spawn to the 2027 Egg pedestal
+; Measured at Speed=55.8: left 1067ms (-59.5), back 667ms (+37.2), left ~242ms (-13.5)
 ReturnToEgg(skipFirstTp := false) {
+    static eggRoute := [[-59.5, 0], [0, 37.2], [-13.5, 0]]
+    static eggSteps := [[0, 0], [0, -5], [5, 0], [0, 5], [0, 5], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [5, 0], [5, 0], [5, 0], [0, 5], [0, 5], [0, 5], [0, 5], [-5, 0], [-5, 0], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [0, -5]]
     Loop 3 {
         if !(skipFirstTp && A_Index = 1)
-            Teleport()
+            TeleportToEggZone()
+        Nap(200)
         Note("Walking to the egg")
-        WalkRoute(Net.spawn, Net.egg)
-        Nap(100)
-        ; tight speed-normalized 5-unit expanding spiral (r=5 then r=10) so we never jump over the egg
-        static eggSteps := [[0, 0], [0, -5], [5, 0], [0, 5], [0, 5], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [5, 0], [5, 0], [5, 0], [0, 5], [0, 5], [0, 5], [0, 5], [-5, 0], [-5, 0], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [0, -5]]
+        St.moveCarry := 0
+        for seg in eggRoute {
+            Move(seg[1], seg[2], false, "egg_" A_Index)
+            Hold([])
+            Nap(60)
+        }
+        Nap(60)
         for step in eggSteps {
             if (step[1] != 0 || step[2] != 0) {
                 Move(step[1], step[2], false, "egg_step")
@@ -2455,9 +2496,7 @@ TestEgg() {
         return
     }
     Note("Egg test started (F7)...")
-    Teleport()
-    EquipAxe()
-    ReturnToEgg(true)
+    ReturnToEgg()
     Note("Egg test complete.", 4000)
 }
 
@@ -4758,6 +4797,113 @@ EnsureElfTutelClosed() {
     return false
 }
 
+EggPromptsVisible() {
+    if !EnsureGdip()
+        return false
+    r := GameRect()
+    if (r.w < 200 || r.h < 150)
+        return false
+    rx0 := Round(r.x + r.w * 0.22), ry0 := Round(r.y + r.h * 0.30)
+    rw := Max(4, Round(r.w * 0.56)), rh := Max(4, Round(r.h * 0.48))
+    hbm := OCR.CreateHBitmap(rx0, ry0, rw, rh, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return false
+    rect := Buffer(16, 0), bmd := Buffer(A_PtrSize = 8 ? 32 : 24, 0)
+    NumPut("int", 0, "int", 0, "int", rw, "int", rh, rect, 0)
+    if DllCall("gdiplus\GdipBitmapLockBits", "ptr", pBmp, "ptr", rect, "uint", 1, "int", 0x26200A, "ptr", bmd) {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+        return false
+    }
+    try {
+        stride := NumGet(bmd, 8, "int")
+        scan0 := NumGet(bmd, 16, "ptr")
+        cols := (rw + 1) // 2
+        gCol := Buffer(cols * 2, 0), yCol := Buffer(cols * 2, 0), pCol := Buffer(cols * 2, 0)
+        minGap := Max(2, Round(r.w * 0.002)), maxGap := Max(10, Round(r.w * 0.030))
+        minBoxW := Max(8, Round(r.w * 0.015)), maxBoxW := Max(14, Round(r.w * 0.045))
+        y := 0
+        while (y + 10 < rh) {
+            c := 0
+            while (c < cols) {
+                x := c * 2, gHit := 0, yHit := 0, pHit := 0
+                Loop 6 {
+                    argb := NumGet(scan0 + (y + (A_Index - 1) * 2) * stride + x * 4, "uint")
+                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                    if (gc >= 190 && rc >= 90 && rc <= 190 && bc <= 95)
+                        gHit += 1
+                    else if (rc >= 215 && gc >= 165 && gc <= 235 && bc <= 90)
+                        yHit += 1
+                    else if (bc >= 200 && rc >= 140 && rc <= 220 && gc <= 125)
+                        pHit += 1
+                }
+                NumPut("ushort", gHit, gCol, c * 2)
+                NumPut("ushort", yHit, yCol, c * 2)
+                NumPut("ushort", pHit, pCol, c * 2)
+                c += 1
+            }
+            c := 0
+            while (c < cols) {
+                if (NumGet(gCol, c * 2, "ushort") = 0) {
+                    c += 1
+                    continue
+                }
+                g0 := c * 2, g1 := g0, gSum := 0, cG := c
+                while (cG < cols && cG * 2 - g0 <= maxBoxW) {
+                    v := NumGet(gCol, cG * 2, "ushort")
+                    if (v > 0)
+                        gSum += v, g1 := cG * 2
+                    cG += 1
+                }
+                if (gSum >= 12 && (g1 - g0) >= minBoxW) {
+                    cY := (g1 + minGap + 1) // 2
+                    y0 := -1, y1 := -1, ySum := 0
+                    while (cY < cols && cY * 2 - g1 <= maxGap + maxBoxW) {
+                        v := NumGet(yCol, cY * 2, "ushort")
+                        if (v > 0) {
+                            if (y0 < 0) {
+                                if (cY * 2 - g1 <= maxGap)
+                                    y0 := cY * 2, y1 := y0, ySum := v
+                            } else if (cY * 2 - y0 <= maxBoxW) {
+                                ySum += v, y1 := cY * 2
+                            } else {
+                                break
+                            }
+                        }
+                        cY += 1
+                    }
+                    if (ySum >= 12 && (y1 - y0) >= minBoxW) {
+                        cP := (y1 + minGap + 1) // 2
+                        p0 := -1, p1 := -1, pSum := 0
+                        while (cP < cols && cP * 2 - y1 <= maxGap + maxBoxW) {
+                            v := NumGet(pCol, cP * 2, "ushort")
+                            if (v > 0) {
+                                if (p0 < 0) {
+                                    if (cP * 2 - y1 <= maxGap)
+                                        p0 := cP * 2, p1 := p0, pSum := v
+                                } else if (cP * 2 - p0 <= maxBoxW) {
+                                    pSum += v, p1 := cP * 2
+                                } else {
+                                    break
+                                }
+                            }
+                            cP += 1
+                        }
+                        if (pSum >= 8 && (p1 - p0) >= minBoxW)
+                            return true
+                    }
+                }
+                c += 1
+            }
+            y += 4
+        }
+        return false
+    } finally {
+        DllCall("gdiplus\GdipBitmapUnlockBits", "ptr", pBmp, "ptr", bmd)
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
 EggTextMatch(text) {
     return RegExMatch(text, "i)\bP[il1t]t[yv]\b") > 0
         || (RegExMatch(text, "i)\bOp[eo0]n\b") > 0 && RegExMatch(text, "i)\bA[uv]t[o0]\b") > 0)
@@ -4766,6 +4912,8 @@ EggTextMatch(text) {
 }
 
 EggVisible(logMiss := false) {
+    if EggPromptsVisible()
+        return true
     text := ReadArea(0.15, 0.02, 0.70, 0.90, 1.5).Text
     if EggTextMatch(text)
         return true
@@ -5259,8 +5407,10 @@ LoadSettings() {
         ["game", "windowH", "WindowH", 768],
         ["idle", "idleMode", "Mode", "egg"],
         ["idle", "snowStockings", "SnowStockings", 1],
-        ["idle", "snowBtnX", "SnowBtnX", 0.6336],
-        ["idle", "snowBtnY", "SnowBtnY", 0.4315],
+        ["idle", "snowBtnX", "SnowBtnX", 0.6050],
+        ["idle", "snowBtnY", "SnowBtnY", 0.4320],
+        ["idle", "eggBtnX", "EggBtnX", 0.6635],
+        ["idle", "eggBtnY", "EggBtnY", 0.4320],
         ["idle", "snowWalkRightMs", "SnowWalkRightMs", 1100],
         ["idle", "autoCollectX", "AutoCollectBtnX", 0.0448],
         ["idle", "autoCollectY", "AutoCollectBtnY", 0.2412],
