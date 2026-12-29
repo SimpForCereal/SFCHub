@@ -235,12 +235,13 @@ InitGui() {
     g.SetFont("s9 Norm cD4D4D8", "Segoe UI")
     TrackCtrl(pd, g.Add("Text", "x189 y534 w66 h26 +0x200 Background121215", "Idle Mode"))
     g.SetFont("s9 Norm cFFFFFF", "Segoe UI")
-    Ui.pdIdleDdl := TrackCtrl(pd, g.Add("DropDownList", "x258 y536 w92 Background1A1A1E cFFFFFF", ["Egg", "Snow"]))
+    Ui.pdIdleDdl := TrackCtrl(pd, g.Add("DropDownList", "x258 y536 w124 Background1A1A1E cFFFFFF", ["Egg", "Snow", "Egg + Minigame"]))
     try DllCall("uxtheme\SetWindowTheme", "ptr", Ui.pdIdleDdl.Hwnd, "str", "DarkMode_CFD", "ptr", 0)
-    Ui.pdIdleDdl.Choose(NormalizeIdleMode(Cfg.idleMode) = "snow" ? 2 : 1)
+    curIdle := NormalizeIdleMode(Cfg.idleMode)
+    Ui.pdIdleDdl.Choose(curIdle = "snow" ? 2 : curIdle = "egg_minigame" ? 3 : 1)
     Ui.pdIdleDdl.OnEvent("Change", (*) => ChangePdIdleMode())
 
-    Ui.btnOcrFail := AddToggleButton(g, 364, 534, 188, 26, "OCR Fail Captures", Cfg.traceOcrFail, (*) => ToggleTraceOcrFail(), pd)
+    Ui.btnOcrFail := AddToggleButton(g, 390, 534, 162, 26, "OCR Fail Captures", Cfg.traceOcrFail, (*) => ToggleTraceOcrFail(), pd)
     AddMiniButton(g, 562, 534, 150, 26, "Open Session Guard", (*) => SwitchMacro("session_guard"), pd)
     g.SetFont("s7 Norm c71717A", "Segoe UI")
     TrackCtrl(pd, g.Add("Text", "x720 y540 w158 h14 +Right Background121215", "VIP & 276 are per-account"))
@@ -779,7 +780,10 @@ ChangePdIdleMode() {
     mode := NormalizeIdleMode(Ui.pdIdleDdl.Text)
     Cfg.idleMode := mode
     IniWrite mode, IniPath(), "idle", "Mode"
-    LogLine("Idle Mode set to: " (mode = "snow" ? "Snow (farm snow between runs)" : "Egg (auto-hatch between runs)") ".")
+    desc := (mode = "snow") ? "Snow (farm snow between runs)"
+        : (mode = "egg_minigame") ? "Egg + Minigame (minigame egg every 3h at :04-:45, then presents)"
+        : "Egg (auto-hatch between runs)"
+    LogLine("Idle Mode set to: " desc ".")
 }
 
 ToggleTraceOcrFail() {
@@ -1166,7 +1170,7 @@ ApplyKeybinds() {
         RegisterOneHotkey(hk, d.fn)
     }
 
-    ; Ctrl+<CalibrateKey> runs Auto-Calibrate and F7 runs Idle Test (Egg or Snow) on Present Delivery tab
+    ; Ctrl+<CalibrateKey> runs Auto-Calibrate and F7 runs Idle Test (Egg, Snow, or Egg + Minigame) on Present Delivery tab
     if (Ui.activeMacro = "present_delivery") {
         calKey := BaseKeyName(Cfg.keyCalibrate)
         if (calKey != "" && KeyMods(Cfg.keyCalibrate) = "") {

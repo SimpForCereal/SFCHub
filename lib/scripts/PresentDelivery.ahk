@@ -12,7 +12,7 @@ PD_Init() {
     Cfg := LoadSettings()
     Data := BuildMapData()
     Net := BuildNetwork()
-    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map(), rowAlts: Map(), triedAlts: Map(), wrongNumber: 0}
+    St := {stop: false, paused: false, pausedMs: 0, turnKeyHeld: "", consecFails: 0, busy: false, pos: 0, since: 0, zoomed: false, camAngle: 0, held: Map(), delivered: 0, runT0: 0, cycleT0: 0, lastSummary: "", moveCarry: 0, cachedList: 0, frames: [], frameSeq: 0, dirReset: false, emptyHour: "", minigameDoneHour: "", lastRawHouses: 0, rawCountExact: false, axeEquipped: false, stationEmpty: false, lastListTrace: "", lastListHouses: "", ocrFailSeq: 0, lastDiscCheck: 0, lastSignalSeq: 0, houseFails: Map(), rowAlts: Map(), triedAlts: Map(), wrongNumber: 0}
     PruneFailedOcrDirs()
     SetTimer PruneFailedOcrDirs, 900000
 }
@@ -110,12 +110,19 @@ class OcrError extends Error {
 class ReconnectedRun extends Error {
 }
 
+IsMinigameHour(hr := Integer(A_Hour)) => Mod(hr, 3) = 0
+
+IdleSpotForMode(mode) => (NormalizeIdleMode(mode) = "snow") ? "snow" : "egg"
+
 HourlyRun() {
-    idleLoc := NormalizeIdleMode(Cfg.idleMode)
+    Cfg.idleMode := NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode))
+    idleLoc := IdleSpotForMode(Cfg.idleMode)
+    atNormalEgg := false
     Loop {
         ResetLog()
         PruneFailedOcrDirs()
-        LogLine("Starting new run. [keep-going v9 | idle=" idleLoc "]")
+        Cfg.idleMode := NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode))
+        LogLine("Starting new run. [keep-going v9 | idle=" Cfg.idleMode "]")
         Webhook.Event("Started", "Run started", "A new delivery run has started.", 0x3BA55D, false, 5)
         St.paused := false
         St.consecFails := 0
@@ -133,10 +140,29 @@ HourlyRun() {
         St.triedAlts := Map()
         St.lastDiscCheck := NowMs()
         cycleHour := HourKey()
+        if (Cfg.idleMode = "egg_minigame" && IsMinigameHour() && St.minigameDoneHour != cycleHour && Integer(A_Min) < 45) {
+            try {
+                RunMinigamePhase(&idleLoc, &atNormalEgg, cycleHour)
+                cycleHour := HourKey()
+                St.runT0 := NowMs()
+                St.cycleT0 := ActiveMs()
+            } catch StopRun {
+                throw StopRun()
+            } catch ReconnectedRun {
+                idleLoc := ""
+                atNormalEgg := false
+                St.pos := 0
+                St.zoomed := false
+                continue
+            }
+        }
+        if (IsMinigameHour() && Integer(A_Min) >= 45)
+            St.minigameDoneHour := HourKey()
         succeeded := false
         ocrFails := 0
         reconnected := false
         try {
+            atNormalEgg := false
             Loop 4 {    ; initial attempt + up to 3 walk-around & teleport retries
                 try {
                     FullRun(idleLoc)
@@ -188,6 +214,7 @@ HourlyRun() {
             }
             if reconnected {
                 idleLoc := ""
+                atNormalEgg := false
                 St.pos := 0
                 St.zoomed := false
                 continue
@@ -195,7 +222,7 @@ HourlyRun() {
             confirmedEmpty := succeeded
             if !succeeded {
                 noProgress := 0
-                Loop 12 {
+                Loop 30 {
                     if (noProgress >= 5)
                         break
                     stStatus := ""
@@ -297,6 +324,7 @@ HourlyRun() {
                         targetLbl := IdleLabel()
                         try {
                             idleLoc := ReturnToIdle()
+                            atNormalEgg := (idleLoc = "egg")
                             St.lastSummary := FinishRunSummary(ActiveMs() - St.cycleT0, confirmedEmpty ? " (after recovery)" : " (station unconfirmed)")
                             break
                         } catch StopRun {
@@ -307,6 +335,7 @@ HourlyRun() {
                         } catch Error as idleErr {
                             Note("Return to " targetLbl " failed (try " A_Index "): " idleErr.Message " - trying again.", 0)
                             idleLoc := ""
+                            atNormalEgg := false
                             ReleaseAll()
                         }
                         if (HourKey() != cycleHour) {
@@ -328,26 +357,109 @@ HourlyRun() {
                     }
                     ReleaseAll()
                 } else {
-                    idleLoc := NormalizeIdleMode(Cfg.idleMode)
+                    idleLoc := IdleSpotForMode(Cfg.idleMode)
+                    atNormalEgg := (idleLoc = "egg")
                 }
                 if reconnected {
                     idleLoc := ""
+                    atNormalEgg := false
                     St.pos := 0
                     St.zoomed := false
                     continue
                 }
             } else {
-                idleLoc := NormalizeIdleMode(Cfg.idleMode)
+                idleLoc := IdleSpotForMode(Cfg.idleMode)
+                atNormalEgg := (idleLoc = "egg")
             }
             doneHour := St.emptyHour != "" ? St.emptyHour : HourKey()
             WaitForNextHour(doneHour, idleLoc, St.lastSummary)
         } catch ReconnectedRun {
             idleLoc := ""
+            atNormalEgg := false
             St.pos := 0
             St.zoomed := false
             continue
         }
     }
+}
+
+RunMinigamePhase(&idleLoc, &atNormalEgg, cycleHour) {
+    ; 1) During :00..:03:59, hatch the normal egg until :04 so we move right before :05
+    if (Integer(A_Min) < 4) {
+        if (!atNormalEgg || idleLoc != "egg") {
+            Loop {
+                try {
+                    ReturnToEgg(idleLoc != "egg" && EggVisible())
+                    idleLoc := "egg"
+                    atNormalEgg := true
+                    break
+                } catch StopRun {
+                    throw StopRun()
+                } catch ReconnectedRun {
+                    throw ReconnectedRun()
+                } catch Error as e {
+                    Note("Return to normal egg before minigame failed (try " A_Index "): " e.Message, 0)
+                    idleLoc := ""
+                    atNormalEgg := false
+                    ReleaseAll()
+                }
+                if (HourKey() != cycleHour || Integer(A_Min) >= 4)
+                    break
+                St.pos := 0
+                try RecoverWalkAndTeleport(A_Index)
+                catch StopRun {
+                    throw StopRun()
+                } catch ReconnectedRun {
+                    throw ReconnectedRun()
+                } catch Error {
+                    ReleaseAll()
+                }
+            }
+        }
+        if (HourKey() = cycleHour && Integer(A_Min) < 4) {
+            WaitUntilTarget(cycleHour, "egg", St.lastSummary, 4, 0, "Minigame Egg at :04")
+            if (NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode)) != "egg_minigame")
+                return
+        }
+    }
+
+    ; 2) At :04..:44, walk from Spawn to the Minigame Egg and hatch through minigame + boosts (:45)
+    if (HourKey() = cycleHour && Integer(A_Min) < 45) {
+        wasOnEgg := (atNormalEgg || idleLoc = "egg")
+        atNormalEgg := false
+        idleLoc := ""
+        Loop {
+            try {
+                GoToMinigameEgg(wasOnEgg)
+                idleLoc := "minigame"
+                break
+            } catch StopRun {
+                throw StopRun()
+            } catch ReconnectedRun {
+                throw ReconnectedRun()
+            } catch Error as mErr {
+                wasOnEgg := false
+                Note("Go to Minigame Egg failed (try " A_Index "): " mErr.Message, 0)
+                ReleaseAll()
+            }
+            if (HourKey() != cycleHour || Integer(A_Min) >= 45)
+                break
+            St.pos := 0
+            try RecoverWalkAndTeleport(A_Index)
+            catch StopRun {
+                throw StopRun()
+            } catch ReconnectedRun {
+                throw ReconnectedRun()
+            } catch Error {
+                ReleaseAll()
+            }
+        }
+        if (HourKey() = cycleHour && Integer(A_Min) < 45) {
+            WaitUntilTarget(cycleHour, "minigame", St.lastSummary, 45, 0, "presents at :45")
+        }
+    }
+    if (HourKey() = cycleHour && Integer(A_Min) >= 45)
+        St.minigameDoneHour := cycleHour
 }
 
 RecoverWalkAndTeleport(attempt, skipWalk := false) {
@@ -379,26 +491,49 @@ SecondsUntilNextHour(doneHour) {
     return (59 - Integer(A_Min)) * 60 + (65 - Integer(A_Sec))
 }
 
+TargetReached(doneHour, targetMin := -1, targetSec := 0) {
+    cur := HourKey()
+    if (targetMin < 0)
+        return cur != doneHour && (Integer(A_Min) > 0 || Integer(A_Sec) >= 5)
+    return cur != doneHour || Integer(A_Min) > targetMin || (Integer(A_Min) = targetMin && Integer(A_Sec) >= targetSec)
+}
+
+TargetSecondsLeft(doneHour, targetMin := -1, targetSec := 0) {
+    if (targetMin < 0)
+        return SecondsUntilNextHour(doneHour)
+    if (HourKey() != doneHour)
+        return 0
+    return Max(0, (targetMin * 60 + targetSec) - (Integer(A_Min) * 60 + Integer(A_Sec)))
+}
+
 WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
+    WaitUntilTarget(doneHour, idleLoc, summary, -1, 0, "top of next hour")
+}
+
+WaitUntilTarget(doneHour, idleLoc := "egg", summary := "", targetMin := -1, targetSec := 0, waitDesc := "top of next hour") {
     loc := IsInteger(idleLoc) ? (idleLoc ? "egg" : "") : StrLower(Trim(String(idleLoc)))
-    atIdle := (loc = "egg" || loc = "snow")
-    rem := SecondsUntilNextHour(doneHour)
-    nextHourUtc := ScriptRunner.NowUtc() + rem
-    ScriptRunner.SetScriptBusy("present_delivery", false, nextHourUtc)
+    atIdle := (loc = "egg" || loc = "snow" || loc = "minigame")
+    rem := TargetSecondsLeft(doneHour, targetMin, targetSec)
+    nextWindowUtc := ScriptRunner.NowUtc() + rem
+    ScriptRunner.SetScriptBusy("present_delivery", false, nextWindowUtc)
     if (ScriptRunner.IsRunning("session_guard") && rem < 600) {
         lastKa := ScriptRunner.LastKeepAliveUtc()
         if (lastKa = 0 || ScriptRunner.NowUtc() - lastKa >= 60) {
-            LogLine("Less than 10m until next hour - requesting Session Guard keep-alive sweep now.")
+            LogLine("Less than 10m until next cycle (" waitDesc ") - requesting Session Guard keep-alive sweep now.")
             ScriptRunner.RequestKeepAlive()
             Sleep 300
             ScriptRunner.WaitForGuard(30000, () => St.stop)
         }
     }
     Cfg.snowStockings := IniRead(IniPath(), "idle", "SnowStockings", Cfg.snowStockings) != "0"
-    locLabel := (loc = "snow") ? "at snow" : (loc = "egg") ? "at egg" : "off idle"
-    Note(Format("Hourly wait: {} until top of next hour (~{}m {}s). {} to stop.", locLabel, rem // 60, Mod(rem, 60), FormatKeyLabel(Cfg.keyStop)), 5000)
+    locLabel := (loc = "snow") ? "at snow" : (loc = "minigame") ? "at minigame egg" : (loc = "egg") ? "at egg" : "off idle"
+    Note(Format("Waiting {}: ~{}m {}s until {}. {} to stop.", locLabel, rem // 60, Mod(rem, 60), waitDesc, FormatKeyLabel(Cfg.keyStop)), 5000)
     lastTip := 0
     lastJump := NowMs()
+    lastPromptCheck := 0
+    lastAutoTry := 0
+    lastAutoOcr := 0
+    minigameAutoOn := false
     stkOpen := false
     stkRefused := false
     stkNextTry := 0
@@ -408,8 +543,7 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
     stkMissTick := 0
     prefix := summary != "" ? summary " | " : ""
     Loop {
-        cur := HourKey()
-        if (cur != doneHour && (Integer(A_Min) > 0 || Integer(A_Sec) >= 5)) {
+        if TargetReached(doneHour, targetMin, targetSec) {
             ToolTip()
             ScriptRunner.WaitForGuard(30000, () => St.stop)
             ScriptRunner.SetScriptBusy("present_delivery", true, 0)
@@ -421,16 +555,37 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
                 if (stkOpen || PdStkHasAnyUiOpen())
                     PdStkStopAndCloseModals()
             }
-            Note("Top of the hour (" FormatTime(, "HH:mm:ss") ") - returning to presents!")
+            Note("Reached " waitDesc " (" FormatTime(, "HH:mm:ss") ") - starting next phase!")
+            return
+        }
+        if (targetMin >= 0 && NormalizeIdleMode(IniRead(IniPath(), "idle", "Mode", Cfg.idleMode)) != "egg_minigame") {
+            ToolTip()
+            ScriptRunner.WaitForGuard(30000, () => St.stop)
+            ScriptRunner.SetScriptBusy("present_delivery", true, 0)
             return
         }
         now := NowMs()
-        rem := SecondsUntilNextHour(doneHour)
+        rem := TargetSecondsLeft(doneHour, targetMin, targetSec)
         if (atIdle && !ScriptRunner.IsRunning("session_guard") && now - lastJump >= 600000) {
             lastJump := now
             FocusGame()
             Tap("Space")
             LogLine("Anti-idle jump (" locLabel ").")
+        }
+        if (loc = "minigame" && !ScriptRunner.IsGuardActive() && now - lastPromptCheck >= 2500 && now - lastAutoTry >= 12000) {
+            lastPromptCheck := now
+            if PdIsGameActive() {
+                needAuto := EggPromptsVisible()
+                if (!needAuto && !minigameAutoOn && Integer(A_Min) >= 5 && now - lastAutoOcr >= 15000) {
+                    lastAutoOcr := now
+                    needAuto := EggVisible(false)
+                }
+                if needAuto {
+                    lastAutoTry := now
+                    if EnsureEggAutoOpen(&minigameAutoOn)
+                        Note("Minigame Egg: Auto-open is on.", 3000)
+                }
+            }
         }
         if (loc = "snow" && Cfg.snowStockings && !stkRefused && !ScriptRunner.IsRunning("stockings") && !ScriptRunner.IsGuardActive()) {
             if stkOpen {
@@ -458,14 +613,14 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
                 guardSoon := ScriptRunner.IsRunning("session_guard") ? ScriptRunner.SecondsUntilNextAction("present_delivery") : -1
                 if (guardSoon < 0 || guardSoon > 12) {
                     ScriptRunner.WaitForGuard(15000, () => St.stop)
-                    nextHourUtc := ScriptRunner.NowUtc() + Max(1, SecondsUntilNextHour(doneHour))
-                    ScriptRunner.SetScriptBusy("present_delivery", true, nextHourUtc)
+                    nextWindowUtc := ScriptRunner.NowUtc() + Max(1, TargetSecondsLeft(doneHour, targetMin, targetSec))
+                    ScriptRunner.SetScriptBusy("present_delivery", true, nextWindowUtc)
                     stkCfg := 0
                     res := ""
                     try res := PdStkEnsureOpening(&stkCfg)
                     finally {
-                        nextHourUtc := ScriptRunner.NowUtc() + Max(1, SecondsUntilNextHour(doneHour))
-                        ScriptRunner.SetScriptBusy("present_delivery", false, nextHourUtc)
+                        nextWindowUtc := ScriptRunner.NowUtc() + Max(1, TargetSecondsLeft(doneHour, targetMin, targetSec))
+                        ScriptRunner.SetScriptBusy("present_delivery", false, nextWindowUtc)
                     }
                     now := NowMs()
                     if (res = "opened") {
@@ -485,12 +640,12 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
             }
         }
         if (now - lastTip >= 15000) {
-            rem := SecondsUntilNextHour(doneHour)
+            rem := TargetSecondsLeft(doneHour, targetMin, targetSec)
             stkSuffix := (loc = "snow" && Cfg.snowStockings && stkOpen) ? " | Stockings: opening" : ""
-            ToolTip prefix Format("Waiting {} for next hour ({:02d}:{:02d} left){} - {} to stop", locLabel, rem // 60, Mod(rem, 60), stkSuffix, FormatKeyLabel(Cfg.keyStop)), 10, 10
+            ToolTip prefix Format("Waiting {} for {} ({:02d}:{:02d} left){} - {} to stop", locLabel, waitDesc, rem // 60, Mod(rem, 60), stkSuffix, FormatKeyLabel(Cfg.keyStop)), 10, 10
             lastTip := now
         }
-        if (loc = "egg" && !ScriptRunner.IsGuardActive())
+        if ((loc = "egg" || loc = "minigame") && !ScriptRunner.IsGuardActive())
             Webhook.WatchHatch()
         Nap(1000)
     }
@@ -533,7 +688,7 @@ FullRun(idleLoc := "egg") {
         Nap(250)
         Note("Leaving Snow: teleport 2/2 to Christmas Event...")
         Teleport(false, false)
-    } else if (loc = "egg") {
+    } else if (loc = "egg" || loc = "minigame") {
         St.delivered := 0
         St.pos := 0
         St.axeEquipped := false
@@ -562,7 +717,7 @@ FullRun(idleLoc := "egg") {
         DeliverAll(initList)
 
     ; 3. collect and deliver until the station is empty
-    Loop 12 {
+    Loop 30 {
         if !PickUp()
             break
         DeliverAll(St.cachedList)
@@ -1177,7 +1332,7 @@ CountListRows(&sawTitle := false, &sawBorder := false) {
         return -1
     r := GameRect()
     bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.145)
-    bw := Round(r.w * 0.114), bh := Round(r.h * 0.235)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.295)
     hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
     pBox := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
@@ -2442,14 +2597,16 @@ PdStkEnsureOpening(&stkCfgOut := 0) {
 }
 
 ; Route in Roblox studs from the 2027 Event spawn to the 2027 Egg pedestal
-; Measured at Speed=55.8: left 1067ms (-59.5), back 667ms (+37.2), left ~242ms (-13.5)
+; Measured with Axe equipped at Speed=55.8: left 800ms (-44.6), back 500ms (+27.9), left 224ms (-12.5)
 ReturnToEgg(skipFirstTp := false) {
-    static eggRoute := [[-59.5, 0], [0, 37.2], [-13.5, 0]]
+    static eggRoute := [[-44.6, 0], [0, 27.9], [-12.5, 0]]
     static eggSteps := [[0, 0], [0, -5], [5, 0], [0, 5], [0, 5], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [5, 0], [5, 0], [5, 0], [0, 5], [0, 5], [0, 5], [0, 5], [-5, 0], [-5, 0], [-5, 0], [-5, 0], [0, -5], [0, -5], [0, -5], [0, -5]]
     Loop 3 {
         if !(skipFirstTp && A_Index = 1)
             TeleportToEggZone()
         Nap(200)
+        if !St.axeEquipped
+            EquipAxe()
         Note("Walking to the egg")
         St.moveCarry := 0
         for seg in eggRoute {
@@ -2465,19 +2622,58 @@ ReturnToEgg(skipFirstTp := false) {
                 Nap(100)
             }
             EnsureElfTutelClosed()
-            if EggVisible(true) {
-                Tap("t")
-                Nap(350)
-                if !MenuOpen() {
-                    Note("Auto-open is on.", 0)
-                    return
-                }
-                Tap("t")    ; that opened the teleport menu: close it and keep looking
-                Nap(180)
+            if (EggVisible(true) && TryToggleEggAutoOpen()) {
+                Note("Auto-open is on.", 0)
+                return
             }
         }
     }
     throw Error("Could not find the egg.")
+}
+
+TryToggleEggAutoOpen() {
+    Tap("t")
+    Nap(350)
+    if !MenuOpen()
+        return true
+    Tap("t")
+    Nap(180)
+    return false
+}
+
+EnsureEggAutoOpen(&opened := false) {
+    opened := false
+    if !EggVisible(false)
+        return false
+    opened := TryToggleEggAutoOpen()
+    return opened
+}
+
+; Walks from the 2027 Event / Firework portal spawn to the pink "!" Minigame Egg pedestal
+GoToMinigameEgg(leaveFirst := false, skipFirstTp := false) {
+    route := [[0, Cfg.minigameSouth], [Cfg.minigameEast, 0]]
+    if leaveFirst
+        LeaveEgg()
+    if !skipFirstTp
+        TeleportToEggZone()
+    Nap(200)
+    if !St.axeEquipped
+        EquipAxe()
+    Note("Walking to the Minigame Egg...")
+    St.moveCarry := 0
+    for seg in route {
+        Move(seg[1], seg[2], false, "minigame_" A_Index)
+        Hold([])
+        Nap(60)
+    }
+    St.pos := 0
+    Nap(150)
+    CaptureFrame("minigame_egg_arrived")
+    FlushFrames()
+    if EnsureEggAutoOpen(&started)
+        Note("Minigame Egg: Auto-open is on.", 0)
+    else
+        Note("Arrived at Minigame Egg (waiting for :05).", 0)
 }
 
 TestEgg() {
@@ -2493,6 +2689,12 @@ TestEgg() {
             PdStkEnsureOpening(&stkCfg)
         }
         Note("Snow test complete.", 4000)
+        return
+    }
+    if (Cfg.idleMode = "egg_minigame") {
+        Note("Minigame Egg test started (F7)...")
+        GoToMinigameEgg(EggVisible())
+        Note("Minigame Egg test complete.", 4000)
         return
     }
     Note("Egg test started (F7)...")
@@ -3183,11 +3385,11 @@ ParseListResult(result, allowBare := false) {
 }
 
 ListScanSpecs() => [
-    [0.874, 0.175, 0.114, 0.205, 0.694, 0, 1.35, 7],
-    [0.874, 0.175, 0.114, 0.205, 1.389, 0, 1.00, 7],
-    [0.874, 0.245, 0.114, 0.135, 0.694, 0, 1.35, 7],
-    [0.874, 0.175, 0.114, 0.205, 0.833, 120, 1.00, 7],
-    [0.874, 0.175, 0.114, 0.205, 1.111, 1150, 1.00, 7]
+    [0.874, 0.175, 0.114, 0.265, 0.694, 0, 1.35, 7],
+    [0.874, 0.175, 0.114, 0.265, 1.389, 0, 1.00, 7],
+    [0.874, 0.245, 0.114, 0.195, 0.694, 0, 1.35, 7],
+    [0.874, 0.175, 0.114, 0.265, 0.833, 120, 1.00, 7],
+    [0.874, 0.175, 0.114, 0.265, 1.111, 1150, 1.00, 7]
 ]
 
 SampleInk(grid, h, w, fy, fx) {
@@ -3840,7 +4042,7 @@ ReadListRows(list, &traceLog := "", stopAtHouse := 0) {
         return 0
     r := GameRect()
     bx0 := Round(r.x + r.w * 0.874), by0 := Round(r.y + r.h * 0.145)
-    bw := Round(r.w * 0.114), bh := Round(r.h * 0.235)
+    bw := Round(r.w * 0.114), bh := Round(r.h * 0.295)
     hbm := OCR.CreateHBitmap(bx0, by0, bw, bh, 0, 1)
     pBox := 0
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBox) || !pBox)
@@ -4506,7 +4708,7 @@ ReadList() {
                     St.dirReset := true
                 }
                 r := GameRect()
-                hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.235), 0, 1)
+                hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.295), 0, 1)
                 SaveHBitmapPng(hbm, dir "\fail_list.png")
             }
         }
@@ -5031,14 +5233,16 @@ PathTo(src, dst) {
 ; time-cost in map pixels: walk, or teleport and walk from spawn
 Cost(a, b) => Min(Dist(a, b), Cfg.tpPx + Dist(Net.spawn, b))
 
-; Exact shortest visiting order (Held-Karp), accounting for periodic ResetEvery teleports
+; Shortest visiting order: exact Held-Karp up to 12 houses, multi-start CI/NN + 2-opt/Or-opt for 13..37
 PlanOrder(start, list) {
     houses := []
     for house in list
         houses.Push(house)
     count := houses.Length
-    if (count > 12)
+    if (count > 38)
         throw Error("The list was misread (too many houses).")
+    if (count > 12)
+        return PlanOrderHeuristic(start, houses)
     best := Map(), from := Map()
     full := (1 << count) - 1
     Loop count {
@@ -5078,6 +5282,144 @@ PlanOrder(start, list) {
         last := from.Has(key) ? from[key] : 0
     }
     return order
+}
+
+RouteCost(start, order) {
+    cur := start, tot := 0.0
+    for h in order {
+        nxt := Net.houseNode[h]
+        tot += Cost(cur, nxt)
+        cur := nxt
+    }
+    return tot + Cost(cur, Net.station)
+}
+
+; Fast asymmetric tour planner for 13..37 houses (Cheapest Insertion + Nearest Neighbor + 2-opt/Or-opt)
+PlanOrderHeuristic(start, houses) {
+    n := houses.Length
+    if (n <= 1)
+        return houses.Clone()
+    bestOrd := SeedInsertionTour(start, houses)
+    OptimizeTour(start, bestOrd)
+    bestCost := RouteCost(start, bestOrd)
+    seedLimit := (n <= 20) ? (n + 1) : 1
+    Loop seedLimit {
+        cand := SeedNearestTour(start, houses, A_Index - 1)
+        OptimizeTour(start, cand)
+        c := RouteCost(start, cand)
+        if (c < bestCost)
+            bestOrd := cand, bestCost := c
+    }
+    return bestOrd
+}
+
+SeedNearestTour(start, houses, firstIdx := 0) {
+    rem := houses.Clone(), order := [], cur := start
+    if (firstIdx > 0) {
+        order.Push(rem[firstIdx])
+        cur := Net.houseNode[rem[firstIdx]]
+        rem.RemoveAt(firstIdx)
+    }
+    while rem.Length {
+        bestIdx := 1, bestCost := 1.0e9
+        Loop rem.Length {
+            c := Cost(cur, Net.houseNode[rem[A_Index]])
+            if (c < bestCost)
+                bestCost := c, bestIdx := A_Index
+        }
+        order.Push(rem[bestIdx]), cur := Net.houseNode[rem[bestIdx]], rem.RemoveAt(bestIdx)
+    }
+    return order
+}
+
+SeedInsertionTour(start, houses) {
+    rem := houses.Clone(), order := []
+    while rem.Length {
+        bestK := 1, bestPos := 1, bestDelta := 1.0e9
+        for k, h in rem {
+            nh := Net.houseNode[h]
+            Loop order.Length + 1 {
+                pos := A_Index
+                a := (pos = 1) ? start : Net.houseNode[order[pos - 1]]
+                b := (pos > order.Length) ? Net.station : Net.houseNode[order[pos]]
+                d := Cost(a, nh) + Cost(nh, b) - Cost(a, b)
+                if (d < bestDelta)
+                    bestDelta := d, bestK := k, bestPos := pos
+            }
+        }
+        order.InsertAt(bestPos, rem[bestK])
+        rem.RemoveAt(bestK)
+    }
+    return order
+}
+
+OptimizeTour(start, order) {
+    n := order.Length
+    if (n <= 1)
+        return
+    improved := true
+    while improved {
+        improved := false
+        Loop n - 1 {
+            i := A_Index
+            prevNode := (i = 1) ? start : Net.houseNode[order[i - 1]]
+            nodeI := Net.houseNode[order[i]]
+            fwdCost := Cost(prevNode, nodeI), revInner := 0
+            j := i + 1
+            while (j <= n) {
+                nodePrev := Net.houseNode[order[j - 1]], nodeJ := Net.houseNode[order[j]]
+                fwdCost += Cost(nodePrev, nodeJ)
+                revInner += Cost(nodeJ, nodePrev)
+                nextNode := (j = n) ? Net.station : Net.houseNode[order[j + 1]]
+                if (Cost(prevNode, nodeJ) + revInner + Cost(nodeI, nextNode) + 1.0e-6 < fwdCost + Cost(nodeJ, nextNode)) {
+                    l := i, r := j
+                    while (l < r)
+                        tmp := order[l], order[l] := order[r], order[r] := tmp, l += 1, r -= 1
+                    improved := true
+                    break 2
+                }
+                j += 1
+            }
+        }
+        if improved
+            continue
+        for segLen in [1, 2, 3] {
+            if (segLen >= n)
+                continue
+            i := 1
+            while (i + segLen - 1 <= n) {
+                j := i + segLen - 1
+                a := (i = 1) ? start : Net.houseNode[order[i - 1]]
+                b := (j = n) ? Net.station : Net.houseNode[order[j + 1]]
+                hFirst := Net.houseNode[order[i]], hLast := Net.houseNode[order[j]]
+                removeGain := Cost(a, hFirst) + Cost(hLast, b) - Cost(a, b)
+                pos := 0
+                while (pos <= n) {
+                    if (pos >= i - 1 && pos <= j) {
+                        pos += 1
+                        continue
+                    }
+                    c := (pos = 0) ? start : Net.houseNode[order[pos]]
+                    d := (pos = n) ? Net.station : Net.houseNode[order[pos + 1]]
+                    addCost := Cost(c, hFirst) + Cost(hLast, d) - Cost(c, d)
+                    if (addCost + 1.0e-6 < removeGain) {
+                        seg := []
+                        Loop segLen
+                            seg.Push(order[i + A_Index - 1])
+                        Loop segLen
+                            order.RemoveAt(i)
+                        ins := (pos > i) ? (pos - segLen + 1) : (pos + 1)
+                        Loop segLen
+                            order.InsertAt(ins + A_Index - 1, seg[A_Index])
+                        improved := true
+                        break 3
+                    }
+                    pos += 1
+                }
+                i += 1
+            }
+        }
+    }
 }
 
 PopCount(x) {
@@ -5397,7 +5739,12 @@ EnsureDir(dir) {
 }
 
 NormalizeIdleMode(mode) {
-    return (StrLower(Trim(String(mode))) = "snow") ? "snow" : "egg"
+    s := StrLower(Trim(String(mode)))
+    if (s = "snow")
+        return "snow"
+    if (s = "egg_minigame" || InStr(s, "mini"))
+        return "egg_minigame"
+    return "egg"
 }
 
 LoadSettings() {
@@ -5411,6 +5758,8 @@ LoadSettings() {
         ["idle", "snowBtnY", "SnowBtnY", 0.4320],
         ["idle", "eggBtnX", "EggBtnX", 0.6635],
         ["idle", "eggBtnY", "EggBtnY", 0.4320],
+        ["idle", "minigameSouth", "MinigameSouth", 92],
+        ["idle", "minigameEast", "MinigameEast", 44],
         ["idle", "snowWalkRightMs", "SnowWalkRightMs", 1100],
         ["idle", "autoCollectX", "AutoCollectBtnX", 0.0448],
         ["idle", "autoCollectY", "AutoCollectBtnY", 0.2412],
@@ -5642,7 +5991,7 @@ SaveFailedOcr(reason, thoughtHouses := "", rawTrace := "", force := false) {
             dir := base "\failed_ocr_" stamp "_" St.ocrFailSeq
         }
         DirCreate dir
-        hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.235), 0, 1)
+        hbm := OCR.CreateHBitmap(Round(r.x + r.w * 0.855), Round(r.y + r.h * 0.145), Round(r.w * 0.145), Round(r.h * 0.295), 0, 1)
         SaveHBitmapPng(hbm, dir "\delivery_list.png")
         logText := "Time: " FormatTime(, "yyyy-MM-dd HH:mm:ss") "`r`n"
         logText .= "Reason: " reason "`r`n"
