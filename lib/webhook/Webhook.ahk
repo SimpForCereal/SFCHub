@@ -14,6 +14,7 @@ class Webhook {
     static lastHatch := 0
     static lastNote := 0
     static lastWatch := 0
+    static lastHatchSeenAt := 0
     static confirmed := false    ; true once the "hatching works" message was sent during this stay at the egg
     static pumpFn := ""
     ; Rarities that only help to recognise a hatch screen. They are never posted, even if they are in HatchWords.
@@ -77,7 +78,7 @@ class Webhook {
     ; writes the editable options into settings.ini the first time
     static Defaults() {
         defaults := Map(
-            "Disconnect", "1", "Rejoin", "1", "RejoinFail", "1", "Empty", "1", "Hatch", "1", "Error", "1", "Axe", "1", "Focus", "1", "Warn", "1", "Started", "0",
+            "Disconnect", "1", "Rejoin", "1", "RejoinFail", "1", "Empty", "1", "Hatch", "1", "Error", "1", "Axe", "1", "Focus", "1", "Warn", "1", "Started", "0", "Minigame", "1",
             "PingId", "", "HatchOk", "1", "HatchWords", "Secret|Supreme|Ultimate", "HatchScanSecs", "2", "HatchFuzzy", "1", "HatchDebug", "0",
             "BakeryStart", "1", "BakeryStop", "1", "BakeryCookie", "1", "BakeryRecord", "1", "BakeryDevReady", "1", "BakeryVipReady", "1", "BakeryVipSkip", "1", "BakeryKeepAlive", "1",
             "BakeryApproach", "1", "BakerySale", "1", "BakerySaleFail", "1", "BakeryTimeout", "1", "BakerySafety", "1", "BakeryOcrNote", "0", "BakeryRetry", "1",
@@ -185,6 +186,35 @@ class Webhook {
         }
     }
 
+    static RecentHatchSeen(maxAgeMs := 15000) {
+        return this.lastHatchSeenAt > 0 && (A_TickCount - this.lastHatchSeenAt) <= maxAgeMs
+    }
+
+    ; Lightweight check for active pet hatch cards on screen (works even without a saved Discord webhook or during cooldowns).
+    static ProbeHatching() {
+        snap := this.Snap()
+        if !snap
+            return false
+        pImg := 0
+        if (!EnsureGdip() || DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", snap.hbm.ptr, "ptr", 0, "ptr*", &pImg) || !pImg)
+            return false
+        try {
+            for pass in [[3.5, 0], [3.5, 1]] {
+                text := ""
+                for sl in this.HatchSlices {
+                    try text .= this.OcrSlice(pImg, snap.w, snap.h, sl, pass[1], pass[2]) "`n"
+                }
+                if (this.HasActiveHatchText(text)) {
+                    this.lastHatchSeenAt := A_TickCount
+                    return true
+                }
+            }
+        } finally {
+            DllCall("gdiplus\GdipDisposeImage", "ptr", pImg)
+        }
+        return false
+    }
+
     ; Test helper: reads the screen right now, ignores the timers and the cooldown, and logs what the OCR saw.
     ; Bind it to a key in App.ahk, for example:   F10::Webhook.ScanNow()
     static ScanNow() {
@@ -264,8 +294,10 @@ class Webhook {
                             LogLine("WEBHOOK: hatch OCR error: " e.Message)
                     }
                 }
-                seen := this.CountKnown(text)
+                seen := this.CountKnown(text, &hasBase)
                 bestSeen := Max(bestSeen, seen)
+                if (seen >= 3 || (seen >= this.MinLabels && hasBase))
+                    this.lastHatchSeenAt := A_TickCount
                 word := this.FindWords(text, words)
                 note := ""
                 if (word != "" && seen < this.MinLabels) {
@@ -338,10 +370,17 @@ class Webhook {
 
     ; ---------- matching the OCR text against the wanted words ----------
 
-    ; the stat panel lines ("Secret Luck: x7.36") must never count as a hatch
-    ; and so are shop signs ("Ultimate! (req. Prestige)") and the game title ("Champions: Ultimate")
+    static HasActiveHatchText(text) {
+        hasBase := false
+        total := this.CountKnown(text, &hasBase)
+        return total >= 3 || (total >= this.MinLabels && hasBase)
+    }
+
+    ; the stat panel lines ("Secret Luck: x7.36"), egg pity bars ("Secret Pity ..."),
+    ; shop signs ("Ultimate! (req. Prestige)"), and the game title ("Champions: Ultimate") must never count
     static StripHud(text) {
         text := RegExReplace(text, "i)\b[\w']+\s*:?\s*l[uv][ce]k\b", " ")
+        text := RegExReplace(text, "i)\b[\w']+\s*:?\s*p[il1t]{1,2}t?[yv]\b", " ")
         text := RegExReplace(text, "i)\b(?:secret|supreme|ultimate)\b\s*!?\s*\(\s*req[^)\r\n]*\)?", " ")
         return RegExReplace(text, "i)\bchampions?\s*:?\s*ultimate\b", " ")
     }
@@ -400,17 +439,23 @@ class Webhook {
     }
 
     ; how many pet label words (rarities and variants) the text contains: tells us the OCR actually read the grid
-    static CountKnown(text) {
+    static CountKnown(text, &hasBase := false) {
         static known := 0
         if !IsObject(known) {
             known := Map()
-            for w in ["common", "uncommon", "rare", "epic", "legendary", "mythic", "eternal", "secret", "supreme", "ultimate", "divine", "golden", "toxic", "shiny", "galaxy"]
+            for w in ["common", "uncommon", "rare", "epic", "legendary", "mythic", "golden", "toxic", "shiny", "galaxy"]
+                known[this.Fold(w)] := 2
+            for w in ["eternal", "secret", "supreme", "ultimate", "divine"]
                 known[this.Fold(w)] := 1
         }
+        hasBase := false
         n := 0
         for t in this.Tokens(text) {
-            if known.Has(this.Fold(t))
+            if known.Has(ft := this.Fold(t)) {
                 n += 1
+                if (known[ft] = 2)
+                    hasBase := true
+            }
         }
         return n
     }

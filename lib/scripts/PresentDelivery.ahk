@@ -428,9 +428,10 @@ RunMinigamePhase(&idleLoc, &atNormalEgg, cycleHour) {
         wasOnEgg := (atNormalEgg || idleLoc = "egg")
         atNormalEgg := false
         idleLoc := ""
+        minigameAutoOn := false
         Loop {
             try {
-                GoToMinigameEgg(wasOnEgg)
+                GoToMinigameEgg(wasOnEgg, false, &minigameAutoOn)
                 idleLoc := "minigame"
                 break
             } catch StopRun {
@@ -439,6 +440,7 @@ RunMinigamePhase(&idleLoc, &atNormalEgg, cycleHour) {
                 throw ReconnectedRun()
             } catch Error as mErr {
                 wasOnEgg := false
+                minigameAutoOn := false
                 Note("Go to Minigame Egg failed (try " A_Index "): " mErr.Message, 0)
                 ReleaseAll()
             }
@@ -455,7 +457,7 @@ RunMinigamePhase(&idleLoc, &atNormalEgg, cycleHour) {
             }
         }
         if (HourKey() = cycleHour && Integer(A_Min) < 45) {
-            WaitUntilTarget(cycleHour, "minigame", St.lastSummary, 45, 0, "presents at :45")
+            WaitUntilTarget(cycleHour, "minigame", St.lastSummary, 45, 0, "presents at :45", minigameAutoOn)
         }
     }
     if (HourKey() = cycleHour && Integer(A_Min) >= 45)
@@ -510,7 +512,7 @@ WaitForNextHour(doneHour, idleLoc := "egg", summary := "") {
     WaitUntilTarget(doneHour, idleLoc, summary, -1, 0, "top of next hour")
 }
 
-WaitUntilTarget(doneHour, idleLoc := "egg", summary := "", targetMin := -1, targetSec := 0, waitDesc := "top of next hour") {
+WaitUntilTarget(doneHour, idleLoc := "egg", summary := "", targetMin := -1, targetSec := 0, waitDesc := "top of next hour", initialAutoOn := false) {
     loc := IsInteger(idleLoc) ? (idleLoc ? "egg" : "") : StrLower(Trim(String(idleLoc)))
     atIdle := (loc = "egg" || loc = "snow" || loc = "minigame")
     rem := TargetSecondsLeft(doneHour, targetMin, targetSec)
@@ -531,9 +533,11 @@ WaitUntilTarget(doneHour, idleLoc := "egg", summary := "", targetMin := -1, targ
     lastTip := 0
     lastJump := NowMs()
     lastPromptCheck := 0
-    lastAutoTry := 0
-    lastAutoOcr := 0
-    minigameAutoOn := false
+    lastAutoTry := initialAutoOn ? NowMs() : 0
+    minigameAutoOn := initialAutoOn
+    minigameAt05 := (Integer(A_Min) >= 5)
+    focusedAt05 := false
+    menuFailStreak := 0
     stkOpen := false
     stkRefused := false
     stkNextTry := 0
@@ -572,18 +576,62 @@ WaitUntilTarget(doneHour, idleLoc := "egg", summary := "", targetMin := -1, targ
             Tap("Space")
             LogLine("Anti-idle jump (" locLabel ").")
         }
-        if (loc = "minigame" && !ScriptRunner.IsGuardActive() && now - lastPromptCheck >= 2500 && now - lastAutoTry >= 12000) {
-            lastPromptCheck := now
-            if PdIsGameActive() {
-                needAuto := EggPromptsVisible()
-                if (!needAuto && !minigameAutoOn && Integer(A_Min) >= 5 && now - lastAutoOcr >= 15000) {
-                    lastAutoOcr := now
-                    needAuto := EggVisible(false)
+        if (loc = "minigame" && !ScriptRunner.IsGuardActive()) {
+            if (!minigameAt05 && Integer(A_Min) >= 5) {
+                minigameAt05 := true
+                minigameAutoOn := false
+                Webhook.lastHatchSeenAt := 0
+                lastPromptCheck := 0
+                lastAutoTry := 0
+                menuFailStreak := 0
+                if (!focusedAt05 && !PdIsGameActive()) {
+                    focusedAt05 := true
+                    try EnsureRobloxFocus()
                 }
-                if needAuto {
-                    lastAutoTry := now
-                    if EnsureEggAutoOpen(&minigameAutoOn)
-                        Note("Minigame Egg: Auto-open is on.", 3000)
+            }
+            if (Integer(A_Min) >= 5 && now - lastPromptCheck >= 3000 && now - lastAutoTry >= 8000) {
+                lastPromptCheck := now
+                if Webhook.RecentHatchSeen(12000) {
+                    minigameAutoOn := true
+                    menuFailStreak := 0
+                } else if PdIsGameActive() {
+                    if Webhook.ProbeHatching() {
+                        minigameAutoOn := true
+                        menuFailStreak := 0
+                    } else {
+                        rechecked := false
+                        if minigameAutoOn {
+                            Nap(900)
+                            if (TargetReached(doneHour, targetMin, targetSec) || !PdIsGameActive())
+                                continue
+                            rechecked := Webhook.ProbeHatching()
+                        }
+                        if rechecked {
+                            minigameAutoOn := true
+                            menuFailStreak := 0
+                        } else {
+                            lastAutoTry := NowMs()
+                            if TryToggleEggAutoOpen() {
+                                minigameAutoOn := true
+                                menuFailStreak := 0
+                                Note("Minigame Egg: Auto-open is on.", 3000)
+                            } else {
+                                minigameAutoOn := false
+                                menuFailStreak += 1
+                                LogLine("Minigame Egg: T opened Teleport menu (attempt " menuFailStreak ")...")
+                                if (menuFailStreak = 3) {
+                                    if NudgeOntoMinigameEgg() {
+                                        minigameAutoOn := true
+                                        menuFailStreak := 0
+                                        Note("Minigame Egg: Auto-open is on.", 3000)
+                                    }
+                                } else if (menuFailStreak >= 4) {
+                                    menuFailStreak := 0
+                                    try GoToMinigameEgg(false, false, &minigameAutoOn)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2632,10 +2680,13 @@ ReturnToEgg(skipFirstTp := false) {
 }
 
 TryToggleEggAutoOpen() {
+    FocusGame()
+    LogLine("Pressing T for egg auto-open...")
     Tap("t")
     Nap(350)
     if !MenuOpen()
         return true
+    LogLine("T opened Teleport menu — closing it.")
     Tap("t")
     Nap(180)
     return false
@@ -2650,7 +2701,8 @@ EnsureEggAutoOpen(&opened := false) {
 }
 
 ; Walks from the 2027 Event / Firework portal spawn to the pink "!" Minigame Egg pedestal
-GoToMinigameEgg(leaveFirst := false, skipFirstTp := false) {
+GoToMinigameEgg(leaveFirst := false, skipFirstTp := false, &autoStarted := false) {
+    autoStarted := false
     route := [[0, Cfg.minigameSouth], [Cfg.minigameEast, 0]]
     if leaveFirst
         LeaveEgg()
@@ -2659,7 +2711,9 @@ GoToMinigameEgg(leaveFirst := false, skipFirstTp := false) {
     Nap(200)
     if !St.axeEquipped
         EquipAxe()
+    Webhook.lastHatchSeenAt := 0
     Note("Walking to the Minigame Egg...")
+    try Webhook.Event("Minigame", "Walking to Minigame Egg", "Teleported to the 2027 Event and walking to the Minigame Egg.", 0x9B59B6, true, 90)
     St.moveCarry := 0
     for seg in route {
         Move(seg[1], seg[2], false, "minigame_" A_Index)
@@ -2667,13 +2721,37 @@ GoToMinigameEgg(leaveFirst := false, skipFirstTp := false) {
         Nap(60)
     }
     St.pos := 0
-    Nap(150)
+    Nap(200)
     CaptureFrame("minigame_egg_arrived")
     FlushFrames()
-    if EnsureEggAutoOpen(&started)
-        Note("Minigame Egg: Auto-open is on.", 0)
-    else
+    if (Integer(A_Min) >= 5) {
+        if TryToggleEggAutoOpen() {
+            autoStarted := true
+            Note("Minigame Egg: Auto-open is on.", 0)
+        } else {
+            Note("Arrived at Minigame Egg (retrying auto-open shortly).", 0)
+        }
+    } else if EggVisible(false) {
+        if TryToggleEggAutoOpen() {
+            autoStarted := true
+            Note("Minigame Egg: Auto-open is on.", 0)
+        }
+    } else {
         Note("Arrived at Minigame Egg (waiting for :05).", 0)
+    }
+}
+
+NudgeOntoMinigameEgg() {
+    static offsets := [[-5, 0], [0, -5], [10, 0], [0, 10], [-10, 0]]
+    FocusGame()
+    for step in offsets {
+        Move(step[1], step[2], false, "minigame_nudge")
+        Hold([])
+        Nap(100)
+        if TryToggleEggAutoOpen()
+            return true
+    }
+    return false
 }
 
 TestEgg() {
