@@ -220,9 +220,15 @@ HourlyRun() {
                 continue
             }
             confirmedEmpty := succeeded
+            minigameDue := false
             if !succeeded {
                 noProgress := 0
                 Loop 30 {
+                    if (HourKey() != cycleHour && Cfg.idleMode = "egg_minigame" && IsMinigameHour() && St.minigameDoneHour != HourKey() && Integer(A_Min) < 45) {
+                        minigameDue := true
+                        Note("Minigame hour reached during station recovery - switching to Minigame phase.", 4000)
+                        break
+                    }
                     if (noProgress >= 5)
                         break
                     stStatus := ""
@@ -240,6 +246,10 @@ HourlyRun() {
                         Note("Gift station check failed (" noProgress "/5): " chkErr.Message, 0)
                         ReleaseAll()
                         FlushFrames()
+                        if (HourKey() != cycleHour && Cfg.idleMode = "egg_minigame" && IsMinigameHour() && St.minigameDoneHour != HourKey() && Integer(A_Min) < 45) {
+                            minigameDue := true
+                            break
+                        }
                         if (noProgress < 5) {
                             St.pos := 0
                             try RecoverWalkAndTeleport(noProgress)
@@ -291,6 +301,10 @@ HourlyRun() {
                         noProgress += 1
                         Note("Gift station status unclear (" stStatus ", " noProgress "/5) - retrying check.", 0)
                     }
+                    if (HourKey() != cycleHour && Cfg.idleMode = "egg_minigame" && IsMinigameHour() && St.minigameDoneHour != HourKey() && Integer(A_Min) < 45) {
+                        minigameDue := true
+                        break
+                    }
                     if (noProgress < 5) {
                         St.pos := 0
                         try RecoverWalkAndTeleport(noProgress)
@@ -309,6 +323,12 @@ HourlyRun() {
                     idleLoc := ""
                     St.pos := 0
                     St.zoomed := false
+                    continue
+                }
+                if minigameDue {
+                    idleLoc := ""
+                    atNormalEgg := false
+                    St.pos := 0
                     continue
                 }
                 if !confirmedEmpty {
@@ -371,7 +391,7 @@ HourlyRun() {
                 idleLoc := IdleSpotForMode(Cfg.idleMode)
                 atNormalEgg := (idleLoc = "egg")
             }
-            doneHour := St.emptyHour != "" ? St.emptyHour : HourKey()
+            doneHour := St.emptyHour != "" ? St.emptyHour : cycleHour
             WaitForNextHour(doneHour, idleLoc, St.lastSummary)
         } catch ReconnectedRun {
             idleLoc := ""
@@ -729,7 +749,7 @@ FullRun(idleLoc := "egg") {
     if (loc = "snow") {
         St.delivered := 0
         St.pos := 0
-        St.axeEquipped := false
+        ; Mega Axe stays equipped across teleports and key 1 is a toggle; do not clear St.axeEquipped here.
         ; Farming snow allows opening Teleport directly; teleport twice so snow walkspeed clears cleanly
         Note("Leaving Snow: teleport 1/2 to Christmas Event...")
         Teleport(true, false)
@@ -739,7 +759,7 @@ FullRun(idleLoc := "egg") {
     } else if (loc = "egg" || loc = "minigame") {
         St.delivered := 0
         St.pos := 0
-        St.axeEquipped := false
+        ; Mega Axe stays equipped across teleports and key 1 is a toggle; do not clear St.axeEquipped here.
         ; 1. walk off the egg so auto-open stops and T opens the teleport menu
         LeaveEgg()
     }
@@ -857,6 +877,7 @@ SearchStationRing(maxSpots := 13) {
 
 ; Walks to the station until it actually answers (list or "no gifts"). Returns "list", "empty", "unreadable" or "miss".
 GoToStation() {
+    spawnTries := 0
     Loop 3 {
         attempt := A_Index
         walkBack := (attempt = 1 && St.pos && St.pos != Net.spawn
@@ -865,13 +886,11 @@ GoToStation() {
             Note("Walking back to the gift station")
             WalkRoute(St.pos, Net.station)
         } else {
+            spawnTries += 1
             if (St.pos != Net.spawn)
                 Teleport()
-            if (attempt = 3) {
-                ; a wrong walk speed is the usual cause of a miss, so make sure the axe is really out
-                St.axeEquipped := false
+            if (!St.axeEquipped && attempt >= 2)
                 EquipAxe()
-            }
             Note("Walking to the gift station (try " attempt "/3)")
             WalkStationFromSpawn()
         }
@@ -883,8 +902,9 @@ GoToStation() {
         St.pos := 0    ; position unknown: forces a teleport on the next try
         if (St.lastRawHouses > 0)
             return "unreadable"
-        LogLine("Gift station did not answer (try " attempt "/3).")
-        if (attempt = 2 && Cfg.speed >= 43)
+        closedTree := EnsureTreePopupClosed()
+        LogLine("Gift station did not answer (try " attempt "/3" (closedTree ? ", closed Christmas Tree modal" : "") ").")
+        if (!closedTree && spawnTries = 2 && Cfg.speed >= 43)
             WarnNoAxe("Missed the gift station twice.")
     }
     return "miss"
@@ -1607,6 +1627,112 @@ FindEggZoneButton() {
     return FindChristmasEventSubButton("egg")
 }
 
+; Locates the bright lime-green "Teleport" button in the Christmas Event row inside pBmp.
+FindChristmasTeleportRect(pBmp, r) {
+    bestY := 0, bestCnt := 0
+    yStart := Round(r.h * 0.34), yEnd := Round(r.h * 0.58)
+    xStart := Round(r.w * 0.48), xEnd := Round(r.w * 0.74)
+    y := yStart
+    while (y < yEnd) {
+        cnt := 0, x := xStart
+        while (x < xEnd) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
+                rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
+                    cnt += 1
+            }
+            x += 2
+        }
+        if (cnt > bestCnt)
+            bestCnt := cnt, bestY := y
+        y += 2
+    }
+    if (bestCnt < 12)
+        return 0
+
+    tpL := xEnd, tpR := xStart, x := xStart
+    while (x < xEnd) {
+        argb := 0
+        if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", bestY, "uint*", &argb) = 0) {
+            rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+            if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95) {
+                if (x < tpL)
+                    tpL := x
+                if (x > tpR)
+                    tpR := x
+            }
+        }
+        x += 1
+    }
+    tpW := tpR - tpL
+    if (tpW < 30)
+        return 0
+
+    tpTop := bestY, minTop := Round(r.h * 0.28)
+    while (tpTop > minTop) {
+        cnt := 0, x := tpL
+        while (x <= tpR) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", tpTop, "uint*", &argb) = 0) {
+                rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
+                    cnt += 1
+            }
+            x += 3
+        }
+        if (cnt < 4)
+            break
+        tpTop -= 2
+    }
+
+    tpBot := bestY, maxBot := Round(r.h * 0.65)
+    while (tpBot < maxBot) {
+        cnt := 0, x := tpL
+        while (x <= tpR) {
+            argb := 0
+            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", tpBot, "uint*", &argb) = 0) {
+                rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
+                if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
+                    cnt += 1
+            }
+            x += 3
+        }
+        if (cnt < 4)
+            break
+        tpBot += 2
+    }
+    return {left: tpL, right: tpR, width: tpW, top: tpTop, bottom: tpBot, cx: (tpL + tpR) / 2, cy: (tpTop + tpBot) / 2}
+}
+
+; Finds the Christmas Event green "Teleport" button coordinates when the Teleport menu is open.
+FindChristmasTeleportButton() {
+    if !EnsureGdip()
+        return 0
+    r := GameRect()
+    if (r.w < 200 || r.h < 150)
+        return 0
+    hbm := OCR.CreateHBitmap(r.x, r.y, r.w, r.h, 0, 1)
+    pBmp := 0
+    if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
+        return 0
+    try {
+        box := FindChristmasTeleportRect(pBmp, r)
+        if !box
+            return 0
+        return {
+            x: Round(box.cx / r.w, 4),
+            y: Round(box.cy / r.h, 4),
+            leftFrac: box.left / r.w,
+            rightFrac: box.right / r.w,
+            topFrac: box.top / r.h,
+            bottomFrac: box.bottom / r.h
+        }
+    } finally {
+        DllCall("gdiplus\GdipDisposeImage", "ptr", pBmp)
+    }
+}
+
 ; Finds the Christmas Event green "Teleport" button, then locates the Bakery coin and either
 ; the white/ice-blue Snowball icon (left) or the 2027 Event icon (right).
 FindChristmasEventSubButton(which := "snow") {
@@ -1620,64 +1746,10 @@ FindChristmasEventSubButton(which := "snow") {
     if (DllCall("gdiplus\GdipCreateBitmapFromHBITMAP", "ptr", hbm.ptr, "ptr", 0, "ptr*", &pBmp) || !pBmp)
         return 0
     try {
-        ; 1) Locate densest lime-green row inside Teleport modal's right side
-        bestY := 0, bestCnt := 0
-        yStart := Round(r.h * 0.34), yEnd := Round(r.h * 0.58)
-        xStart := Round(r.w * 0.48), xEnd := Round(r.w * 0.74)
-        y := yStart
-        while (y < yEnd) {
-            cnt := 0, x := xStart
-            while (x < xEnd) {
-                argb := 0
-                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", y, "uint*", &argb) = 0) {
-                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
-                    if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
-                        cnt += 1
-                }
-                x += 2
-            }
-            if (cnt > bestCnt)
-                bestCnt := cnt, bestY := y
-            y += 2
-        }
-        if (bestCnt < 12)
+        box := FindChristmasTeleportRect(pBmp, r)
+        if !box
             return 0
-
-        ; 2) Find horizontal span of the Teleport button on bestY and its top edge
-        tpL := xEnd, tpR := xStart, x := xStart
-        while (x < xEnd) {
-            argb := 0
-            if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", bestY, "uint*", &argb) = 0) {
-                rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
-                if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95) {
-                    if (x < tpL)
-                        tpL := x
-                    if (x > tpR)
-                        tpR := x
-                }
-            }
-            x += 1
-        }
-        tpW := tpR - tpL
-        if (tpW < 30)
-            return 0
-
-        tpTop := bestY, minTop := Round(r.h * 0.28)
-        while (tpTop > minTop) {
-            cnt := 0, x := tpL
-            while (x <= tpR) {
-                argb := 0
-                if (DllCall("gdiplus\GdipBitmapGetPixel", "ptr", pBmp, "int", x, "int", tpTop, "uint*", &argb) = 0) {
-                    rc := (argb >> 16) & 0xFF, gc := (argb >> 8) & 0xFF, bc := argb & 0xFF
-                    if (gc >= 205 && rc >= 115 && rc <= 195 && bc <= 95)
-                        cnt += 1
-                }
-                x += 3
-            }
-            if (cnt < 4)
-                break
-            tpTop -= 2
-        }
+        tpL := box.left, tpR := box.right, tpW := box.width, tpTop := box.top
 
         ; 3) Locate golden Bakery coin directly above the middle/right of the Teleport button
         cx0 := Round(tpL + tpW * 0.45), cx1 := tpR + 6
@@ -2824,10 +2896,25 @@ Teleport(skipCamera := false, allowEggLeave := true) {
         }
         if open {
             r := GameRect()
+            wasUnknown := !St.pos
             tx := (A_Index > 1 && Mod(A_Index, 2) = 0 && r.w / r.h < 1.5) ? 0.5902 : Cfg.tpX
             ty := (A_Index > 1 && Mod(A_Index, 2) = 0 && r.w / r.h < 1.5) ? 0.4708 : Cfg.tpY
+            ; Verify/auto-adjust against the actual green Christmas Event Teleport button so shifted layouts never misclick
+            if (wasUnknown || A_Index > 1) {
+                tpBtn := FindChristmasTeleportButton()
+                if tpBtn {
+                    inBox := (tx >= tpBtn.leftFrac && tx <= tpBtn.rightFrac && ty >= tpBtn.topFrac && ty <= tpBtn.bottomFrac)
+                    if !inBox {
+                        if Cfg.trace
+                            LogLine(Format("TRACE Teleport adjusted click ({:.4f},{:.4f}) -> auto ({:.4f},{:.4f})", tx, ty, tpBtn.x, tpBtn.y))
+                        tx := tpBtn.x, ty := tpBtn.y
+                    }
+                }
+            }
             ClickAt(r.x + r.w * tx, r.y + r.h * ty)
-            Nap(Cfg.loadMs)
+            ; Cross-zone teleports need enough settle time for Roblox's spawn camera reset before SetupCamera rotates
+            loadWait := wasUnknown ? Max(Cfg.loadMs, 1750) : Max(Cfg.loadMs, 1000)
+            Nap(loadWait)
             stillOpen := MenuOpen()
             if stillOpen {
                 Nap(300)
@@ -4820,7 +4907,7 @@ AxeToastState(text) {
     ; Reject "unequipped" variants FIRST (including split "Un equipped", "un-equipped", "ln equipped", "nequipped")
     if RegExMatch(text, "i)(?:^|[\s\-_'.,!])(?:[uvl1i]n|n)[\s\-_']*e?qu?[il1]p")
         return "unequipped"
-    if RegExMatch(text, "i)\bequ?[il1]pp?ed\b.{0,40}\bax[eoc3]?\b")
+    if RegExMatch(text, "i)\bequ?[il1]pp?ed\b.{0,45}(?:\b[a4]x[eoc3]?|\bmega\s*[a4]?x)")
         return "equipped"
     return ""
 }
@@ -4829,7 +4916,7 @@ AxeEquippedTextMatch(text) => (AxeToastState(text) = "equipped")
 
 ReadAxeToast() {
     scale := Min(3, Max(2.0, 2.0 * 1080 / GameRect().h))
-    return ReadAreaSmooth(0.15, 0.77, 0.70, 0.12, scale).Text
+    return ReadAreaSmooth(0.18, 0.77, 0.64, 0.105, scale).Text
 }
 
 ; Isolates white toast text with dark border (maps crisp white fill -> black ink on white bg)
@@ -4839,8 +4926,8 @@ ReadAxeToastWhite() {
     if !EnsureGdip()
         return ""
     r := GameRect()
-    rx0 := Round(r.x + r.w * 0.15), ry0 := Round(r.y + r.h * 0.77)
-    w := Round(r.w * 0.70), h := Round(r.h * 0.12)
+    rx0 := Round(r.x + r.w * 0.18), ry0 := Round(r.y + r.h * 0.77)
+    w := Round(r.w * 0.64), h := Round(r.h * 0.105)
     scale := Min(3.0, Max(2.0, 2.0 * 1080 / r.h))
     hbm := OCR.CreateHBitmap(rx0, ry0, w, h, 0, 1)
     pSrc := 0, pDst := 0, pGfx := 0, locked := false
@@ -4900,6 +4987,24 @@ PollAxeToast(&lastText) {
     s2 := AxeToastState(masked)
     if (s2 = "unequipped" || s2 = "equipped")
         return s2
+    scale := Min(3, Max(2.0, 2.0 * 1080 / GameRect().h))
+    soft := ReadAreaSmooth(0.18, 0.77, 0.64, 0.105, scale, 1).Text
+    if (soft != "")
+        lastText := soft
+    s3 := AxeToastState(soft)
+    if (s3 = "unequipped" || s3 = "equipped")
+        return s3
+    return ""
+}
+
+PollAxeStateWindow(&lastText, checks := 5, stepMs := 85) {
+    Loop checks {
+        res := PollAxeToast(&lastText)
+        if (res != "")
+            return res
+        if (A_Index < checks)
+            Nap(stepMs)
+    }
     return ""
 }
 
@@ -4909,44 +5014,45 @@ EquipAxe() {
         axeKey := "1"
     Note("Equipping axe (key " FormatKeyLabel(axeKey) ")...")
     lastText := ""
-    sawUnequipped := false
-    presses := 0
-    maxPresses := 2
-    while (presses < maxPresses) {
+    ; Clear any lingering toast from a prior action before toggling
+    pre := PollAxeToast(&lastText)
+    if (pre = "equipped") {
+        St.axeEquipped := true
+        Note("Axe equipped confirmed.")
+        return true
+    }
+    if (pre = "unequipped")
+        Nap(250)
+
+    Tap(axeKey)
+    Nap(120)
+    state := PollAxeStateWindow(&lastText, 5, 85)
+    if (state = "equipped") {
+        St.axeEquipped := true
+        Note("Axe equipped confirmed.")
+        return true
+    }
+    if (state = "unequipped") {
+        if Cfg.trace
+            LogLine("TRACE EquipAxe saw unequipped (press=1) [" StrReplace(lastText, "`n", " | ") "] - pressing " FormatKeyLabel(axeKey) " again")
+        Nap(280)
         Tap(axeKey)
-        presses += 1
-        Nap((sawUnequipped && presses > 1) ? 300 : 120)
-        state := ""
-        Loop 3 {
-            res := PollAxeToast(&lastText)
-            if (res != "") {
-                state := res
-                break
-            }
-            Nap(80)
-        }
-        if (state = "equipped") {
+        Nap(140)
+        state2 := PollAxeStateWindow(&lastText, 5, 85)
+        if (state2 = "equipped") {
             St.axeEquipped := true
             Note("Axe equipped confirmed.")
             return true
         }
-        if (state = "unequipped") {
-            if Cfg.trace
-                LogLine("TRACE EquipAxe saw unequipped (press=" presses ") [" StrReplace(lastText, "`n", " | ") "] - pressing " FormatKeyLabel(axeKey) " again")
-            sawUnequipped := true
-            if (presses = maxPresses && maxPresses < 3)
-                maxPresses := 3
-            Nap(60)
-            continue
-        }
-        Nap(60)
-    }
-    if Cfg.trace
-        LogLine("TRACE EquipAxe miss presses=" presses " sawUnequipped=" (sawUnequipped ? 1 : 0) " last=[" StrReplace(lastText, "`n", " | ") "]")
-    if sawUnequipped
+        if Cfg.trace
+            LogLine("TRACE EquipAxe after unequip press=2 state=[" state2 "] last=[" StrReplace(lastText, "`n", " | ") "]")
         Note("WARNING: Axe was toggled back on after unequip, but OCR could not confirm the second toast.", 7000)
-    else
-        WarnNoAxe("Could not confirm axe equipped via OCR.")
+        return false
+    }
+    ; Never press axeKey a second time blindly when OCR returns "" — tapping again would unequip a newly equipped axe
+    if Cfg.trace
+        LogLine("TRACE EquipAxe unconfirmed after 1 press (skipping blind second toggle) last=[" StrReplace(lastText, "`n", " | ") "]")
+    WarnNoAxe("Could not confirm axe equipped via OCR.")
     return false
 }
 
